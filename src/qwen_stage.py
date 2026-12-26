@@ -53,7 +53,15 @@ PROMPT = (
     '\'reception dancing\', \'candid guests\'", '
     '"album_value": integer 1-10 for how much this photo deserves a place in the final '
     "album (consider emotional moment, composition, subject prominence -- not just "
-    'technical quality), "description": "one sentence description"}'
+    'technical quality), "description": "one sentence description", '
+    '"camera_attention": "unclear"}\n'
+    "camera_attention must be exactly one of: looking_at_camera, looking_away, "
+    "not_applicable, unclear. "
+    "For a posed portrait or group photo, mark looking_at_camera when the main subjects "
+    "appear to face the camera, and looking_away when they clearly do not. Use "
+    "not_applicable for candid action, scenery, or photos without a clear person subject; "
+    "use unclear when gaze cannot be judged. Prefer eye contact only as a gentle tie-breaker "
+    "for posed portraits: never penalize a meaningful candid moment."
 )
 
 
@@ -84,7 +92,8 @@ def select_candidates(conn) -> list[tuple[str, str]]:
     )
     conn.commit()
     return cur.execute(
-        "SELECT file_hash, path FROM photos WHERE is_qwen_candidate = 1 AND ai_description IS NULL"
+        "SELECT file_hash, path FROM photos WHERE is_qwen_candidate = 1 "
+        "AND (ai_description IS NULL OR camera_attention IS NULL)"
     ).fetchall()
 
 
@@ -209,10 +218,16 @@ def run(db_path: str, limit: int | None) -> None:
                 failed += 1
                 progress.update(i, f"{ok} analyzed, {failed} failed")
                 continue
+            attention = result.get("camera_attention")
+            if attention not in {"looking_at_camera", "looking_away", "not_applicable", "unclear"}:
+                print(f"  [{i}/{len(candidates)}] invalid camera_attention for {path}; treating as unclear")
+                attention = "unclear"
             cur.execute(
-                "UPDATE photos SET event_tag = ?, album_value = ?, ai_description = ? "
+                "UPDATE photos SET event_tag = ?, album_value = ?, ai_description = ?, "
+                "camera_attention = ? "
                 "WHERE file_hash = ?",
-                (result.get("event_tag"), result.get("album_value"), result.get("description"), file_hash),
+                (result.get("event_tag"), result.get("album_value"), result.get("description"),
+                 attention, file_hash),
             )
             ok += 1
             progress.update(i, f"{ok} analyzed, {failed} failed")

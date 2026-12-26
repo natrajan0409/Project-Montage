@@ -62,16 +62,22 @@ See [Roadmap](#roadmap--current-status) for exactly what's done vs. planned.
   (vision-language, face detection, quality scoring) runs on local weights.
 - **Smart curation.** Perceptual-hash burst/duplicate grouping, technical quality scoring
   (sharpness, exposure), and a vision-language model's judgment of which photos actually
-  deserve a place in the album — not just the sharpest ones.
+  deserve a place in the album — not just the sharpest ones. For posed portraits, Qwen
+  gives a small preference to people looking at the camera; candid photos are not
+  penalized.
 - **People clustering.** Faces are detected and grouped into people automatically; a
   browser UI lets you name, merge, or deprioritize clusters.
 - **Automatic storyboard + spread layout.** Event/story detection sequences photos
   chronologically by section; a layout grammar assigns hero/supporting slots per spread.
-- **Faces are never cropped out.** Content-aware cropping only ever trims background
-  *around* a detected face (never the face region itself), and the renderer fits each
-  photo into its slot preserving its own aspect ratio (contain-fit, not crop-to-fill) —
-  so a photo's natural proportions are respected instead of being force-cropped to match
-  a fixed slot shape.
+- **Automatic framing protects detected faces.** Content-aware crop suggestions include
+  the detected subject, and the renderer fits each photo into its slot preserving its
+  aspect ratio (contain-fit, not crop-to-fill). Manual framing controls let you adjust
+  focus and zoom when needed; those are user-directed overrides.
+- **Presentation stays editable.** Set the exact caption on each spread, and review
+  subtle per-photo brightness/contrast suggestions before approving them. Neither effect
+  suggestions nor their application changes the original photo.
+- **Optional event opening page.** Add a function title, venue, date/time, bride/groom
+  names, and one selected couple photo before the album spreads, or leave it out.
 - **Multiple design styles** (modern minimal, luxury wedding, editorial, documentary),
   separate from layout, so changing style never touches slot geometry.
 - **Editable, not a black box.** Every spread can be locked, regenerated individually or
@@ -210,6 +216,15 @@ each detected moment plus every photo not assigned to a moment, so projects with
 singletons can still send nearly every photo through the model. This is the slowest
 pipeline stage.
 
+When describing posed portraits, Qwen also classifies whether people appear to be looking
+at the camera. This is only a gentle shortlist preference: photos labeled as candid or
+looking away are not scored down.
+
+If you use a database created by an earlier version, the next Qwen run will revisit
+previously analyzed candidates that do not yet have this classification. That run can take
+as long as the original analysis; it starts only when you start the Qwen stage, not when
+the app launches.
+
 As a rough hardware-specific reference, a Qwen2.5-VL 3B Q4_K_M run on a 4 GB GTX 1650
 processed its first 50 candidates in about 15 minutes, including model startup. Image
 complexity, GPU load, and server startup affect the rate; several hundred candidates can
@@ -266,8 +281,10 @@ Start button (a screen is greyed out in the step bar until its data exists):
 - **Spread Editor** — start "Intelligent cropping" then "Render spreads", then swap a
   slot's photo via a photo-picker (click a same-event candidate's thumbnail, no typing
   filenames), mark a candidate as a duplicate right from the picker, lock a spread,
-  regenerate one or all unlocked spreads, or type a plain-English instruction in the chat
-  panel. To remove a duplicate (or any unwanted photo) from the album entirely: mark it,
+  edit a spread caption, adjust each photo's focus/zoom, and optionally approve a subtle
+  tonal-effect suggestion. You can also regenerate one or all unlocked spreads, or type a
+  plain-English instruction in the chat panel. To remove a duplicate (or any unwanted
+  photo) from the album entirely: mark it,
   then re-run Shortlist (Setup) → Spread layout planning (Storyboard) → Face detection/
   People clustering (People) → Cropping/Render (Spread Editor) — each screen's own Start
   button re-runs just its stage(s) against the updated shortlist. Note this regenerates
@@ -277,8 +294,9 @@ Start button (a screen is greyed out in the step bar until its data exists):
   what that screen controls (e.g. "use 12x24 landscape" on Setup, "merge person 5 and
   person 8 as Groom" on People, "move spread 4 to the end" on Storyboard) and approve or
   discard what it proposes before it's applied.
-- **Export** — check the preflight results (resolution, missing assets), then click Export:
-  a native Save As dialog lets you name the PDF and choose where it goes. After a
+- **Export** — optionally fill in the opening-page event details and choose a couple photo,
+  check the preflight results (resolution, missing assets), then click Export: a native
+  Save As dialog lets you name the PDF and choose where it goes. After a
   successful export, the working project database and exports folder are wiped
   automatically so the next project starts clean — your source photos are never touched.
 
@@ -300,7 +318,7 @@ src/                   All application code (stdlib http.server web app + pipeli
   export_app.py          Export screen
   import_stage.py, burst_stage.py, quality_stage.py, qwen_stage.py,
   shortlist_stage.py, spread_stage.py, face_stage.py, person_cluster_stage.py,
-  crop_stage.py, render_stage.py, export_pdf.py
+  crop_stage.py, render_stage.py, photo_effects.py, event_page.py, export_pdf.py
                           The pipeline stages, each also runnable standalone
   progress.py             Shared progress counts, elapsed-time, ETA reporting
   conversation_stage.py  Qwen-VL prompt building + op validation for chat editing

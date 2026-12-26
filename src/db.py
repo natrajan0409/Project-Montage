@@ -34,6 +34,7 @@ CREATE TABLE IF NOT EXISTS photos (
     ai_description      TEXT,
     event_tag           TEXT,              -- Qwen-VL scene/event classification, free text
     album_value         REAL,              -- Qwen-VL judged album-worthiness, 1-10
+    camera_attention    TEXT,              -- gaze category for posed portraits; NULL until analyzed
     is_qwen_candidate   INTEGER DEFAULT 0, -- 1 if selected to run through Qwen (best-per-moment + singles)
     selection_score     REAL,
     is_duplicate        INTEGER NOT NULL DEFAULT 0  -- user-marked duplicate; excluded from swap candidates
@@ -84,6 +85,10 @@ def _migrate(conn: sqlite3.Connection) -> None:
         conn.execute("ALTER TABLE photos ADD COLUMN event_tag TEXT")
         conn.execute("ALTER TABLE photos ADD COLUMN album_value REAL")
         conn.execute("ALTER TABLE photos ADD COLUMN is_qwen_candidate INTEGER DEFAULT 0")
+        conn.commit()
+
+    if "camera_attention" not in cols:
+        conn.execute("ALTER TABLE photos ADD COLUMN camera_attention TEXT")
         conn.commit()
 
     if "is_duplicate" not in cols:

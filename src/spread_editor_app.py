@@ -1,14 +1,15 @@
 """Phase 3 (project-plan.md) last slice: spread editor with lock/regenerate (idea §16/§17,
 MVP-locked per idea §30 "Editable spreads. Lock/regenerate.").
 
-Scope: view every spread, swap which photo fills a slot, lock a spread (locking blocks
-both slot edits and regenerate on it -- "regeneration never touches locked spreads", idea
-§17), and regenerate a single spread (recompute its crops + re-render just that one page)
-or every unlocked spread in one action ("regenerate this spread... not the entire album",
-idea §16). Out of scope for this first pass, per the same MVP note that explicitly warns
-against the editor growing into Photoshop/Lightroom (idea §30 closing remarks): resizing
-frames, changing layout template, adding text/background, and freehand crop repositioning
--- all real idea §16 items, left for a later iteration once this baseline is validated.
+Scope: view every spread, swap which photo fills a slot, edit its caption, adjust a
+photo's framing, approve/remove subtle tonal suggestions, lock a spread (locking blocks
+edits and regeneration -- "regeneration never touches locked spreads", idea §17), and
+regenerate a single spread or every unlocked spread. The manual framing controls are
+bounded crop overrides; they do not change the underlying source photo.
+
+Out of scope, per the MVP note against growing the editor into Photoshop/Lightroom (idea
+§30 closing remarks): resizing frames, changing layout templates, adding backgrounds, or
+freehand retouching.
 
 Stdlib-only (http.server), same pattern as the other Phase 3 apps. Reuses
 `crop_stage.compute_crop` and `render_stage.render_spread` directly (not as subprocesses)
@@ -31,9 +32,10 @@ from PIL import Image, ImageOps
 import project_app
 import web_theme
 from conversation_stage import candidate_pool, propose_edits
-from crop_stage import compute_crop
+from crop_stage import apply_framing, compute_crop
 from db import connect
 from layout_geometry import DEFAULT_ORIENTATION, DEFAULT_SIZE, get_geometry
+from photo_effects import suggest_effect
 from qwen_stage import start_server, stop_server
 from render_stage import render_spread
 from spread_stage import effective_orientation
@@ -77,18 +79,44 @@ def _rendered_path(out_dir: str, spread_number: int) -> str | None:
     return matches[0] if matches else None
 
 
+def _crop_entry(crops_all: list[dict], spread_number: int) -> dict | None:
+    return next((entry for entry in crops_all if entry["spread"] == spread_number), None)
+
+
+def _write_spread_render(conn: sqlite3.Connection, spread: dict, crops: dict,
+                         out_dir: str, size: str, orientation: str, style: str) -> str:
+    geometry = get_geometry(size, orientation)
+    canvas = render_spread(conn, spread, crops, geometry, style)
+    os.makedirs(out_dir, exist_ok=True)
+    out_path = os.path.join(out_dir, f"spread_{spread['spread']:03d}_{spread['layout']}.jpg")
+    canvas.save(out_path, "JPEG", quality=92)
+    for stale_path in glob.glob(os.path.join(out_dir, f"spread_{spread['spread']:03d}_*.jpg")):
+        if stale_path != out_path:
+            os.remove(stale_path)
+    return out_path
+
+
 def _regenerate_spread(conn: sqlite3.Connection, spread: dict, crops_all: list[dict],
                         out_dir: str, size: str, orientation: str, style: str) -> str:
     """Recomputes crops for `spread`'s current slots and re-renders it. Returns the
     written image path. Mutates crops_all in place (replacing/adding this spread's entry)."""
     geometry = get_geometry(size, orientation)
     aspects = geometry.slot_aspect_ratios(spread["layout"])
+    entry = _crop_entry(crops_all, spread["spread"])
+    old_crops = entry.get("crops", {}) if entry else {}
     crops = {}
     for slot, info in spread["slots"].items():
         target_aspect = aspects.get(slot, 1.33)
-        crops[slot] = compute_crop(conn, info["filename"], target_aspect)
+        crop = compute_crop(conn, info["filename"], target_aspect)
+        previous = old_crops.get(slot)
+        if previous and previous.get("filename") == info["filename"]:
+            framing = previous.get("framing")
+            if framing:
+                crop = apply_framing(crop, framing["x"], framing["y"], framing["zoom"])
+            if previous.get("effect"):
+                crop["effect"] = previous["effect"]
+        crops[slot] = crop
 
-    entry = next((c for c in crops_all if c["spread"] == spread["spread"]), None)
     if entry is None:
         entry = {"spread": spread["spread"], "event": spread["event"], "layout": spread["layout"], "crops": crops}
         crops_all.append(entry)
@@ -102,10 +130,7 @@ def _regenerate_spread(conn: sqlite3.Connection, spread: dict, crops_all: list[d
     if old_path:
         os.remove(old_path)
 
-    canvas = render_spread(conn, spread, crops, geometry, style)
-    out_path = os.path.join(out_dir, f"spread_{spread['spread']:03d}_{spread['layout']}.jpg")
-    canvas.save(out_path, "JPEG", quality=92)
-    return out_path
+    return _write_spread_render(conn, spread, crops, out_dir, size, orientation, style)
 
 
 def _grid_html(spreads: list[dict], mount: str) -> str:
@@ -167,13 +192,17 @@ document.getElementById('bulkBtn').addEventListener('click', () => {
     )
 
 
-def _render_detail(spreads_path: str, spread_number: int, mount: str, out_dir: str, db_path: str) -> bytes | None:
+def _render_detail(spreads_path: str, spread_number: int, mount: str, out_dir: str,
+                   db_path: str, crops_path: str) -> bytes | None:
     spreads = _load_json(spreads_path)
     spread = next((s for s in spreads if s["spread"] == spread_number), None)
     if spread is None:
         return None
     locked = spread.get("locked", False)
     has_render = _rendered_path(out_dir, spread_number) is not None
+    crops_all = _load_json(crops_path) if Path(crops_path).exists() else []
+    crop_entry = _crop_entry(crops_all, spread_number)
+    crops_by_slot = crop_entry.get("crops", {}) if crop_entry else {}
     conn = connect(db_path)
     try:
         dup_flags = {
@@ -193,6 +222,10 @@ def _render_detail(spreads_path: str, spread_number: int, mount: str, out_dir: s
         raw_filename = info["filename"]
         filename = html.escape(raw_filename)
         is_dup = dup_flags.get(raw_filename, False)
+        crop_info = crops_by_slot.get(slot, {})
+        framing = crop_info.get("framing", {"x": 0, "y": 0, "zoom": 1})
+        effect = crop_info.get("effect")
+        slot_url = urllib.parse.quote(slot, safe="")
         rows.append(f"""
         <div class="slot card">
           <img src="{mount}/slot_thumb/{spread_number}/{urllib.parse.quote(slot)}">
@@ -202,8 +235,28 @@ def _render_detail(spreads_path: str, spread_number: int, mount: str, out_dir: s
             <button type="button" class="btn btn-outline swap-btn" data-slot="{html.escape(slot)}" {'disabled' if locked else ''}>Swap&hellip;</button>
             <button type="button" class="btn btn-outline btn-sm dup-toggle-btn" data-filename="{filename}" data-dup="{'1' if is_dup else '0'}">{'Unmark duplicate' if is_dup else 'Mark duplicate'}</button>
           </div>
+          <details class="photo-controls">
+            <summary>Adjust framing</summary>
+            <label>Horizontal focus <input type="range" min="-100" max="100" value="{framing.get('x', 0)}" data-frame-x></label>
+            <label>Vertical focus <input type="range" min="-100" max="100" value="{framing.get('y', 0)}" data-frame-y></label>
+            <label>Zoom <input type="range" min="70" max="200" value="{round(float(framing.get('zoom', 1)) * 100)}" data-frame-zoom></label>
+            <button type="button" class="btn btn-outline btn-sm save-framing" data-url="{mount}/spread/{spread_number}/framing/{slot_url}" {'disabled' if locked else ''}>Apply framing</button>
+            <span class="photo-control-status" data-frame-status></span>
+          </details>
+          <details class="photo-controls">
+            <summary>Photo touch</summary>
+            <div class="photo-control-status" data-effect-status>{html.escape(effect.get('label', 'Subtle adjustment applied') if effect else '')}</div>
+            <button type="button" class="btn btn-outline btn-sm suggest-effect" data-url="{mount}/spread/{spread_number}/effect/{slot_url}/suggest" {'disabled' if locked else ''}>Suggest a subtle effect</button>
+            <button type="button" class="btn btn-primary btn-sm apply-effect" data-url="{mount}/spread/{spread_number}/effect/{slot_url}/approve" style="display:none;" {'disabled' if locked else ''}>Approve suggestion</button>
+            <button type="button" class="btn btn-outline btn-sm clear-effect" data-url="{mount}/spread/{spread_number}/effect/{slot_url}/clear" {'disabled' if locked or not effect else ''}>Remove effect</button>
+          </details>
         </div>""")
     lock_label = "Unlock" if locked else "Lock"
+    caption_value = (
+        spread.get("caption") or ""
+        if "caption" in spread
+        else (spread.get("event") or "").replace("_", " ").title()
+    )
     extra_head = """
 <style>
 a.back { display: inline-block; margin-bottom: 1em; font-size: 12.5px; color: var(--text-muted); }
@@ -212,6 +265,12 @@ a.back { display: inline-block; margin-bottom: 1em; font-size: 12.5px; color: va
 .slot { display: flex; gap: 0.6em; align-items: center; padding: 0.6em; }
 .slot img { width: 70px; height: 70px; object-fit: cover; border-radius: 6px; }
 .slot input[type=text] { width: 14em; }
+.photo-controls { flex-basis:100%; font-size:12px; color:var(--text-muted); }
+.photo-controls label { display:flex; align-items:center; gap:8px; margin:5px 0; }
+.photo-controls input[type=range] { width:180px; }
+.photo-control-status { font-size:11.5px; margin:4px 0; color:var(--text-faint); }
+.caption-edit { display:flex; gap:8px; align-items:center; margin:12px 0; flex-wrap:wrap; }
+.caption-edit input { min-width:250px; flex:1; }
 .controls { margin: 0.4em 0; display: flex; gap: 0.6em; align-items: center; flex-wrap: wrap; }
 #regenStatus { color: var(--emerald-strong); font-weight: 600; }
 .locked-note { color: var(--brown); font-weight: 600; }
@@ -241,6 +300,12 @@ a.back { display: inline-block; margin-bottom: 1em; font-size: 12.5px; color: va
 <a class="back" href="{mount}/">&larr; All spreads</a>
 <h1 style="font-size:18px;">Spread {spread_number} &mdash; {html.escape(spread.get('event') or '')} ({html.escape(spread['layout'])})</h1>
 {'<p class="locked-note">Locked -- unlock to edit or regenerate.</p>' if locked else ''}
+<div class="caption-edit card">
+  <label for="spreadCaption">Caption</label>
+  <input type="text" id="spreadCaption" maxlength="200" value="{html.escape(caption_value, quote=True)}" {'disabled' if locked else ''}>
+  <button type="button" class="btn btn-outline" id="saveCaption" data-url="{mount}/spread/{spread_number}/caption" {'disabled' if locked else ''}>Save caption</button>
+  <span id="captionStatus" class="photo-control-status"></span>
+</div>
 {f'<img class="rendered" src="{mount}/rendered/{spread_number}?t={hash(json.dumps(spread))}">' if has_render else
  '<div class="card" style="padding:16px 20px;color:var(--text-faint);font-size:12.5px;">'
  'Not rendered yet -- click "Regenerate this spread" below, or run the Render stage above.</div>'}
@@ -372,6 +437,65 @@ document.querySelectorAll('.dup-toggle-btn').forEach(dupBtn => {{
     fetch('{mount}/photo/' + encodeURIComponent(filename) + '/duplicate?value=' + newValue, {{method: 'POST'}}).then(() => location.reload());
   }});
 }});
+const saveCaption = document.getElementById('saveCaption');
+if (saveCaption) {{
+  saveCaption.addEventListener('click', () => {{
+    const status = document.getElementById('captionStatus');
+    const fields = new URLSearchParams();
+    fields.set('caption', document.getElementById('spreadCaption').value);
+    status.textContent = 'Saving...';
+    fetch(saveCaption.dataset.url, {{
+      method: 'POST', headers: {{'Content-Type': 'application/x-www-form-urlencoded'}}, body: fields.toString(),
+    }}).then(r => {{
+      if (r.ok) location.reload();
+      else status.textContent = 'Could not save caption.';
+    }}).catch(() => {{ status.textContent = 'Request failed.'; }});
+  }});
+}}
+document.querySelectorAll('.save-framing').forEach(button => {{
+  button.addEventListener('click', () => {{
+    const panel = button.closest('.photo-controls');
+    const status = panel.querySelector('[data-frame-status]');
+    const inputs = panel.querySelectorAll('input[type=range]');
+    const framing = {{
+      x: Number(inputs[0].value), y: Number(inputs[1].value), zoom: Number(inputs[2].value) / 100,
+    }};
+    status.textContent = 'Updating framing...';
+    fetch(button.dataset.url, {{
+      method: 'POST', headers: {{'Content-Type': 'application/json'}}, body: JSON.stringify(framing),
+    }}).then(r => {{
+      if (r.ok) location.reload();
+      else status.textContent = 'Could not update framing.';
+    }}).catch(() => {{ status.textContent = 'Request failed.'; }});
+  }});
+}});
+document.querySelectorAll('.suggest-effect').forEach(button => {{
+  button.addEventListener('click', () => {{
+    const panel = button.closest('.photo-controls');
+    const status = panel.querySelector('[data-effect-status]');
+    const apply = panel.querySelector('.apply-effect');
+    status.textContent = 'Checking photo...';
+    apply.style.display = 'none';
+    fetch(button.dataset.url, {{method: 'POST'}}).then(r => r.json()).then(data => {{
+      if (data.suggestion) {{
+        status.textContent = 'Suggested: ' + data.suggestion.label + '. Approve to apply.';
+        apply.style.display = 'inline-flex';
+      }} else {{
+        status.textContent = data.message || 'No obvious tonal adjustment suggested.';
+      }}
+    }}).catch(() => {{ status.textContent = 'Could not analyze this photo.'; }});
+  }});
+}});
+document.querySelectorAll('.apply-effect, .clear-effect').forEach(button => {{
+  button.addEventListener('click', () => {{
+    const status = button.closest('.photo-controls').querySelector('[data-effect-status]');
+    status.textContent = 'Rendering effect...';
+    fetch(button.dataset.url, {{method: 'POST'}}).then(r => {{
+      if (r.ok) location.reload();
+      else status.textContent = 'Could not update photo effect.';
+    }}).catch(() => {{ status.textContent = 'Request failed.'; }});
+  }});
+}});
 """)
     return web_theme.page_shell(
         "/editor/", f"Spread {spread_number}", f"{spread.get('layout')} &middot; {'locked' if locked else 'unlocked'}",
@@ -458,7 +582,7 @@ def make_handler(db_path: str, spreads_path: str, crops_path: str, out_dir: str,
                     n = int(path.rsplit("/", 1)[-1])
                 except ValueError:
                     self.send_response(400); self.end_headers(); return
-                body = _render_detail(spreads_path, n, mount, out_dir, db_path)
+                body = _render_detail(spreads_path, n, mount, out_dir, db_path, crops_path)
                 if body is None:
                     self.send_response(404); self.end_headers(); return
                 self._send_bytes(body, "text/html; charset=utf-8")
@@ -604,6 +728,120 @@ def make_handler(db_path: str, spreads_path: str, crops_path: str, out_dir: str,
                     self.send_response(404); self.end_headers(); return
 
                 action = parts[2] if len(parts) > 2 else None
+
+                if action == "caption" and len(parts) == 3:
+                    if spread.get("locked", False):
+                        self.send_response(409); self.end_headers(); return
+                    fields = urllib.parse.parse_qs(self._read_body(), keep_blank_values=True)
+                    caption = fields.get("caption", [""])[0]
+                    if len(caption) > 200:
+                        self._send_bytes(b'{"error":"Caption must be 200 characters or fewer."}',
+                                         "application/json", 400)
+                        return
+                    spread["caption"] = caption
+                    _save_json(spreads_path, spreads)
+                    crops_all = _load_json(crops_path) if Path(crops_path).exists() else []
+                    entry = _crop_entry(crops_all, n)
+                    if entry:
+                        conn = connect(db_path)
+                        try:
+                            _write_spread_render(
+                                conn, spread, entry.get("crops", {}), out_dir,
+                                _size(), _orientation(), style,
+                            )
+                        finally:
+                            conn.close()
+                    self._send_bytes(b'{"ok":true}', "application/json")
+                    return
+
+                if action == "framing" and len(parts) == 4:
+                    if spread.get("locked", False):
+                        self.send_response(409); self.end_headers(); return
+                    slot = urllib.parse.unquote(parts[3])
+                    if slot not in spread["slots"]:
+                        self.send_response(404); self.end_headers(); return
+                    try:
+                        framing = json.loads(self._read_body())
+                        conn = connect(db_path)
+                        try:
+                            crops_all = _load_json(crops_path) if Path(crops_path).exists() else []
+                            entry = _crop_entry(crops_all, n)
+                            crop_info = entry.get("crops", {}).get(slot) if entry else None
+                            if not crop_info or crop_info.get("filename") != spread["slots"][slot]["filename"]:
+                                self._send_bytes(b'{"error":"Run crop generation before adjusting framing."}',
+                                                 "application/json", 409)
+                                return
+                            updated = apply_framing(
+                                crop_info, float(framing["x"]), float(framing["y"]),
+                                float(framing["zoom"]),
+                            )
+                            entry["crops"][slot] = updated
+                            _write_spread_render(
+                                conn, spread, entry["crops"], out_dir,
+                                _size(), _orientation(), style,
+                            )
+                            _save_json(crops_path, crops_all)
+                        finally:
+                            conn.close()
+                    except (json.JSONDecodeError, KeyError, TypeError, ValueError) as exc:
+                        self._send_bytes(
+                            json.dumps({"error": str(exc)}).encode("utf-8"),
+                            "application/json", 400,
+                        )
+                        return
+                    self._send_bytes(b'{"ok":true}', "application/json")
+                    return
+
+                if action == "effect" and len(parts) == 5:
+                    if spread.get("locked", False):
+                        self.send_response(409); self.end_headers(); return
+                    slot = urllib.parse.unquote(parts[3])
+                    operation = parts[4]
+                    if slot not in spread["slots"]:
+                        self.send_response(404); self.end_headers(); return
+                    if operation not in {"suggest", "approve", "clear"}:
+                        self.send_response(404); self.end_headers(); return
+                    conn = connect(db_path)
+                    try:
+                        row = conn.execute(
+                            "SELECT path FROM photos WHERE filename = ?",
+                            (spread["slots"][slot]["filename"],),
+                        ).fetchone()
+                        if row is None:
+                            self.send_response(404); self.end_headers(); return
+                        suggestion = (
+                            suggest_effect(row[0]) if operation in {"suggest", "approve"} else None
+                        )
+                        if operation == "suggest":
+                            self._send_bytes(
+                                json.dumps({"suggestion": suggestion}).encode("utf-8"),
+                                "application/json",
+                            )
+                            return
+                        crops_all = _load_json(crops_path) if Path(crops_path).exists() else []
+                        entry = _crop_entry(crops_all, n)
+                        crop_info = entry.get("crops", {}).get(slot) if entry else None
+                        if not crop_info or crop_info.get("filename") != spread["slots"][slot]["filename"]:
+                            self._send_bytes(b'{"error":"Run crop generation before applying effects."}',
+                                             "application/json", 409)
+                            return
+                        if operation == "approve":
+                            if suggestion is None:
+                                self._send_bytes(b'{"error":"No tonal effect is recommended for this photo."}',
+                                                 "application/json", 409)
+                                return
+                            crop_info["effect"] = suggestion
+                        else:
+                            crop_info.pop("effect", None)
+                        _write_spread_render(
+                            conn, spread, entry["crops"], out_dir,
+                            _size(), _orientation(), style,
+                        )
+                        _save_json(crops_path, crops_all)
+                    finally:
+                        conn.close()
+                    self._send_bytes(b'{"ok":true}', "application/json")
+                    return
 
                 if action == "lock":
                     spread["locked"] = not spread.get("locked", False)

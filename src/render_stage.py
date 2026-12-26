@@ -16,6 +16,7 @@ from PIL import Image, ImageDraw, ImageFont, ImageOps
 
 from db import connect
 from layout_geometry import DEFAULT_ORIENTATION, DEFAULT_SIZE, get_geometry
+from photo_effects import apply_effect
 from progress import ProgressReporter
 from style_stage import DEFAULT_STYLE, get_style
 
@@ -29,6 +30,12 @@ def _load_font(font_path: str | None, size: int) -> ImageFont.FreeTypeFont:
         except OSError:
             pass
     return ImageFont.load_default()
+
+
+def caption_text(spread: dict) -> str:
+    if "caption" in spread:
+        return spread.get("caption") or ""
+    return (spread.get("event") or "").replace("_", " ").title()
 
 
 def render_spread(conn, spread: dict, crops_by_slot: dict, geometry, style_name: str = DEFAULT_STYLE) -> Image.Image:
@@ -52,6 +59,7 @@ def render_spread(conn, spread: dict, crops_by_slot: dict, geometry, style_name:
             # same space before cropping, or the box would land on the wrong region.
             img = ImageOps.exif_transpose(img).convert("RGB")
             cropped = img.crop((round(x1), round(y1), round(x2), round(y2)))
+            cropped = apply_effect(cropped, crop_info.get("effect"))
 
             # "Contain" fit, not "cover"/crop-to-fill (changed 2026-09-01 per user report:
             # crop-to-fill was cutting off faces whenever a photo's aspect didn't match its
@@ -80,7 +88,7 @@ def render_spread(conn, spread: dict, crops_by_slot: dict, geometry, style_name:
             )
             canvas.paste(resized, (paste_x, paste_y))
 
-    caption = spread.get("event", "").replace("_", " ").title()
+    caption = caption_text(spread)
     if caption:
         font = _load_font(style["caption_font"], style["caption_size"])
         draw = ImageDraw.Draw(canvas)

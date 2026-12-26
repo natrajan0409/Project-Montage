@@ -23,8 +23,10 @@ from collections.abc import Callable
 
 from PIL import Image
 
+from event_page import render_opening_page
 from layout_geometry import DEFAULT_ORIENTATION, DEFAULT_SIZE, get_geometry
 from progress import ProgressReporter
+from style_stage import DEFAULT_STYLE
 
 MIN_DPI = 250  # below this, print quality is visibly soft; 300 is the design target
 
@@ -77,7 +79,9 @@ def run_preflight(rendered_dir: str, spreads_path: str, size: str = DEFAULT_SIZE
 def export_pdf(rendered_dir: str, spreads_path: str, out_pdf: str, skip_failed: bool = False,
                 size: str = DEFAULT_SIZE, orientation: str = DEFAULT_ORIENTATION,
                 preflight_results: list[dict] | None = None,
-                on_progress: Callable[[str], None] | None = None) -> None:
+                on_progress: Callable[[str], None] | None = None,
+                opening_page: dict | None = None,
+                style_name: str = DEFAULT_STYLE) -> int:
     with open(spreads_path, encoding="utf-8") as f:
         spreads = {s["spread"]: s for s in json.load(f)}
 
@@ -95,7 +99,15 @@ def export_pdf(rendered_dir: str, spreads_path: str, out_pdf: str, skip_failed: 
         raise SystemExit("Preflight check failed. Fix the issues above, or pass --skip-failed to export anyway.")
 
     pages = []
-    progress = ProgressReporter("Preparing PDF pages", len(spreads), "pages", on_progress=on_progress)
+    total_pages = len(spreads) + int(opening_page is not None)
+    progress = ProgressReporter("Preparing PDF pages", total_pages, "pages", on_progress=on_progress)
+    page_offset = 0
+    if opening_page is not None:
+        pages.append(render_opening_page(
+            opening_page["details"], opening_page["photo_path"], size, orientation, style_name
+        ))
+        page_offset = 1
+        progress.update(1, "opening page ready")
     skipped = 0
     for i, n in enumerate(sorted(spreads), 1):
         spread = spreads[n]
@@ -104,21 +116,26 @@ def export_pdf(rendered_dir: str, spreads_path: str, out_pdf: str, skip_failed: 
         if result and not result["ok"]:
             print(f"Skipping spread {n} due to preflight issues: {'; '.join(result['issues'])}")
             skipped += 1
-            progress.update(i, f"{len(pages)} pages ready, {skipped} skipped")
+            progress.update(i + page_offset, f"{len(pages)} pages ready, {skipped} skipped")
             continue
         pages.append(Image.open(image_path).convert("RGB"))
-        progress.update(i, f"{len(pages)} pages ready, {skipped} skipped")
+        progress.update(i + page_offset, f"{len(pages)} pages ready, {skipped} skipped")
 
-    if not pages:
+    if len(pages) == page_offset:
+        for page in pages:
+            page.close()
         raise SystemExit("No spreads passed preflight; nothing to export.")
 
     os.makedirs(os.path.dirname(out_pdf) or ".", exist_ok=True)
     write_progress = ProgressReporter("Writing PDF", 1, "file", on_progress=on_progress)
-    pages[0].save(out_pdf, "PDF", save_all=True, append_images=pages[1:], resolution=300.0)
-    for p in pages:
-        p.close()
+    try:
+        pages[0].save(out_pdf, "PDF", save_all=True, append_images=pages[1:], resolution=300.0)
+    finally:
+        for page in pages:
+            page.close()
     write_progress.update(1)
-    print(f"Exported {len(pages)} spreads to {out_pdf}")
+    print(f"Exported {len(pages)} pages to {out_pdf}")
+    return len(pages)
 
 
 if __name__ == "__main__":

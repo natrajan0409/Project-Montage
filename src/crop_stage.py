@@ -22,6 +22,7 @@ whole photo is always visible.
 
 import argparse
 import json
+import math
 
 import cv2
 import numpy as np
@@ -103,6 +104,64 @@ def expand_with_margin(box, img_w: int, img_h: int,
     return x1, y1, x2, y2
 
 
+def expand_to_aspect(box, img_w: int, img_h: int,
+                     target_aspect: float) -> tuple[float, float, float, float]:
+    """Expand a safe subject box to the slot ratio without trimming the subject."""
+    if target_aspect <= 0:
+        raise ValueError("target_aspect must be positive")
+    x1, y1, x2, y2 = box
+    width, height = x2 - x1, y2 - y1
+    if width <= 0 or height <= 0:
+        return box
+
+    if width / height < target_aspect:
+        width = height * target_aspect
+    else:
+        height = width / target_aspect
+    if width > img_w or height > img_h:
+        return box
+
+    center_x, center_y = (x1 + x2) / 2, (y1 + y2) / 2
+    x1, y1 = center_x - width / 2, center_y - height / 2
+    x1 = min(max(0.0, x1), img_w - width)
+    y1 = min(max(0.0, y1), img_h - height)
+    return x1, y1, x1 + width, y1 + height
+
+
+def apply_framing(crop_info: dict, offset_x: float, offset_y: float, zoom: float) -> dict:
+    if not all(math.isfinite(value) for value in (offset_x, offset_y, zoom)):
+        raise ValueError("framing values must be finite numbers")
+    if not -100 <= offset_x <= 100 or not -100 <= offset_y <= 100:
+        raise ValueError("framing offsets must be between -100 and 100")
+    if not 0.7 <= zoom <= 2.0:
+        raise ValueError("zoom must be between 0.7 and 2.0")
+
+    base_box = crop_info.get("auto_crop_box") or crop_info.get("crop_box")
+    image_size = crop_info.get("image_size")
+    if not base_box or not image_size or len(base_box) != 4 or len(image_size) != 2:
+        raise ValueError("crop information is missing a valid crop box or image size")
+
+    img_w, img_h = image_size
+    x1, y1, x2, y2 = base_box
+    width = min(float(img_w), max(1.0, (x2 - x1) / zoom))
+    height = min(float(img_h), max(1.0, (y2 - y1) / zoom))
+    min_cx, max_cx = width / 2, img_w - width / 2
+    min_cy, max_cy = height / 2, img_h - height / 2
+    base_cx, base_cy = (x1 + x2) / 2, (y1 + y2) / 2
+    center_x = min(max(base_cx + offset_x / 100 * (max_cx - min_cx) / 2, min_cx), max_cx)
+    center_y = min(max(base_cy + offset_y / 100 * (max_cy - min_cy) / 2, min_cy), max_cy)
+    framed = dict(crop_info)
+    framed["auto_crop_box"] = [round(value, 1) for value in base_box]
+    framed["crop_box"] = [
+        round(center_x - width / 2, 1),
+        round(center_y - height / 2, 1),
+        round(center_x + width / 2, 1),
+        round(center_y + height / 2, 1),
+    ]
+    framed["framing"] = {"x": offset_x, "y": offset_y, "zoom": zoom}
+    return framed
+
+
 _ROTATED_90_TAGS = {5, 6, 7, 8}  # EXIF orientation tags where display dims are swapped
 
 
@@ -143,7 +202,8 @@ def compute_crop(conn, filename: str, target_aspect: float) -> dict:
             source = "full_image"
 
     crop = expand_with_margin(subject_box, img_w, img_h, margin_frac=margin)
-    return {
+    crop = expand_to_aspect(crop, img_w, img_h, target_aspect)
+    result = {
         "filename": filename,
         "subject_source": source,
         "num_faces": len(faces),
@@ -151,6 +211,9 @@ def compute_crop(conn, filename: str, target_aspect: float) -> dict:
         "crop_box": [round(v, 1) for v in crop],
         "image_size": [img_w, img_h],
     }
+    result["auto_crop_box"] = result["crop_box"]
+    result["framing"] = {"x": 0, "y": 0, "zoom": 1.0}
+    return result
 
 
 def run(db_path: str, spreads_path: str, out_path: str, size: str = DEFAULT_SIZE,

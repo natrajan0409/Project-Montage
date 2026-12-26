@@ -15,17 +15,25 @@ from collections import defaultdict
 from db import connect
 from progress import ProgressReporter
 
+CAMERA_ATTENTION_BONUS = 5.0
+
+
+def selection_score(quality: float, album_value: float, camera_attention: str | None) -> float:
+    score = quality * 0.4 + (album_value * 10) * 0.6
+    if camera_attention == "looking_at_camera":
+        score += CAMERA_ATTENTION_BONUS
+    return score
+
 
 def compute_selection_scores(conn) -> None:
     cur = conn.cursor()
     rows = cur.execute(
-        "SELECT file_hash, quality_score, album_value FROM photos "
+        "SELECT file_hash, quality_score, album_value, camera_attention FROM photos "
         "WHERE quality_score IS NOT NULL AND album_value IS NOT NULL"
     ).fetchall()
     progress = ProgressReporter("Computing selection scores", len(rows))
-    for i, (file_hash, quality, album_value) in enumerate(rows, 1):
-        # quality_score is already 0-100ish; album_value is 1-10 -> scale to 0-100
-        score = quality * 0.4 + (album_value * 10) * 0.6
+    for i, (file_hash, quality, album_value, camera_attention) in enumerate(rows, 1):
+        score = selection_score(quality, album_value, camera_attention)
         cur.execute("UPDATE photos SET selection_score = ? WHERE file_hash = ?", (score, file_hash))
         progress.update(i)
     conn.commit()

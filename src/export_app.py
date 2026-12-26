@@ -11,6 +11,7 @@ explains that, rather than offering a selector that would silently do nothing.
 """
 
 import argparse
+import io
 import html
 import json
 import os
@@ -19,12 +20,37 @@ import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+from PIL import Image, ImageOps
+
+from db import connect
 import web_theme
 from export_pdf import export_pdf, run_preflight
 from layout_geometry import DEFAULT_ORIENTATION, DEFAULT_SIZE
 from style_stage import DEFAULT_STYLE
 
 SIZES = ["12x18", "12x24", "12x30", "12x36"]
+
+
+def _event_photo_options(db_path: str | None, selected_hash: str) -> str:
+    if not db_path or not Path(db_path).exists():
+        return '<option value="">Import photos before selecting one</option>'
+    conn = connect(db_path)
+    try:
+        photos = conn.execute(
+            "SELECT file_hash, filename, event_tag FROM photos "
+            "WHERE is_duplicate = 0 ORDER BY datetime_orig, filename"
+        ).fetchall()
+    finally:
+        conn.close()
+    options = ['<option value="">Choose a couple photo</option>']
+    for file_hash, filename, event_tag in photos:
+        description = f"{filename} - {event_tag}" if event_tag else filename
+        selected = " selected" if file_hash == selected_hash else ""
+        options.append(
+            f'<option value="{html.escape(file_hash, quote=True)}"{selected}>'
+            f'{html.escape(description)}</option>'
+        )
+    return "".join(options)
 
 
 def _preflight_html(results: list[dict]) -> str:
@@ -51,10 +77,17 @@ def _preflight_html(results: list[dict]) -> str:
 
 
 def _render_index(rendered_dir: str, spreads_path: str, size: str, orientation: str, style: str,
-                   mount: str, message: str | None) -> bytes:
+                   mount: str, message: str | None, db_path: str | None = None,
+                   event_details_path: str | None = None) -> bytes:
     results = run_preflight(rendered_dir, spreads_path, size, orientation) if Path(spreads_path).exists() else []
     passed = sum(1 for r in results if r.get("ok"))
     can_export = bool(results)
+    event_details = {}
+    if event_details_path and Path(event_details_path).exists():
+        with open(event_details_path, encoding="utf-8") as f:
+            event_details = json.load(f)
+    event_photo_hash = event_details.get("couple_photo_hash", "")
+    photo_options = _event_photo_options(db_path, event_photo_hash)
     extra_head = """
 <style>
 .preflight-row{display:flex;align-items:flex-start;gap:10px;padding:9px 0;border-bottom:1px solid var(--border-soft);font-size:12.5px;}
@@ -67,6 +100,10 @@ def _render_index(rendered_dir: str, spreads_path: str, size: str, orientation: 
 #exportStatus{margin-top:10px;font-size:12.5px;color:var(--emerald-strong);font-weight:600;}
 form.config{display:flex;flex-wrap:wrap;align-items:center;gap:10px;}
 form.config input[type=text]{flex:1;min-width:220px;}
+.event-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:10px;}
+.event-grid label{display:flex;flex-direction:column;gap:4px;font-size:12px;color:var(--text-muted);}
+.event-grid input,.event-grid select{width:100%;}
+#eventPhotoPreview{max-width:320px;max-height:180px;object-fit:contain;border-radius:8px;margin-top:10px;}
 </style>"""
     message_html = f'<p style="color:var(--emerald-strong);font-weight:600;">{html.escape(message)}</p>' if message else ""
     body = f"""
@@ -78,6 +115,29 @@ form.config input[type=text]{flex:1;min-width:220px;}
   <div class="kv"><div class="k">Rendered dir</div><div>{html.escape(rendered_dir)}</div></div>
   <p style="font-size:11.5px;color:var(--text-faint);margin-top:8px;">To change size or style, change it on
   Setup, then re-render from the Spread Editor screen ("regenerate all"), then reopen this screen.</p>
+</div>
+
+<div class="card" style="padding:18px 20px;">
+  <div class="section-title" style="margin-bottom:10px;">Optional opening page</div>
+  <p style="font-size:12px;color:var(--text-faint);">Add an event title page before the spreads. It uses the same print size and design style.</p>
+  <label style="display:flex;align-items:center;gap:8px;margin:10px 0;">
+    <input type="checkbox" id="includeOpeningPage" {'checked' if event_details.get('include', False) else ''}>
+    Include opening page in the PDF
+  </label>
+  <div class="event-grid">
+    <label>Function name / title<input id="functionName" maxlength="100" value="{html.escape(event_details.get('function_name', ''), quote=True)}"></label>
+    <label>Venue<input id="eventVenue" maxlength="120" value="{html.escape(event_details.get('venue', ''), quote=True)}"></label>
+    <label>Date<input id="eventDate" type="date" value="{html.escape(event_details.get('event_date', ''), quote=True)}"></label>
+    <label>Time<input id="eventTime" type="time" value="{html.escape(event_details.get('event_time', ''), quote=True)}"></label>
+    <label>Bride<input id="brideName" maxlength="80" value="{html.escape(event_details.get('bride_name', ''), quote=True)}"></label>
+    <label>Groom<input id="groomName" maxlength="80" value="{html.escape(event_details.get('groom_name', ''), quote=True)}"></label>
+    <label>Couple photo<select id="couplePhoto">{photo_options}</select></label>
+  </div>
+  <img id="eventPhotoPreview" alt="Selected couple photo preview"
+       src="{mount}/event-photo/{urllib.parse.quote(event_photo_hash)}"
+       style="{'display:none;' if not event_photo_hash else ''}">
+  <button id="saveEventDetails" class="btn btn-outline" type="button">Save page details</button>
+  <span id="eventDetailsStatus" aria-live="polite"></span>
 </div>
 
 <div class="card" style="padding:18px 20px;">
@@ -93,39 +153,93 @@ form.config input[type=text]{flex:1;min-width:220px;}
   <button id="exportBtn" class="btn btn-primary" {'disabled' if not can_export else ''}>Export PDF&hellip;</button>
   <span id="exportStatus" aria-live="polite"></span>
 </div>"""
-    progress_path = f"{mount}/progress" if mount else "/export/progress"
+    progress_path = f"{mount}/progress" if mount else "/progress"
+    details_path = f"{mount}/event-details" if mount else "/event-details"
+    export_path = f"{mount}/export" if mount else "/export"
     extra_script = ("""
 const btn = document.getElementById('exportBtn');
+const detailsUrl = '""" + details_path + """';
+const exportUrl = '""" + export_path + """';
+const progressUrl = '""" + progress_path + """';
+function eventDetailsPayload() {
+  return {
+    include: document.getElementById('includeOpeningPage').checked,
+    function_name: document.getElementById('functionName').value,
+    venue: document.getElementById('eventVenue').value,
+    event_date: document.getElementById('eventDate').value,
+    event_time: document.getElementById('eventTime').value,
+    bride_name: document.getElementById('brideName').value,
+    groom_name: document.getElementById('groomName').value,
+    couple_photo_hash: document.getElementById('couplePhoto').value,
+  };
+}
+function saveEventDetails() {
+  const details = eventDetailsPayload();
+  if (details.include && (!details.function_name.trim() || !details.couple_photo_hash)) {
+    return Promise.reject(new Error('Enter a function title and choose a couple photo, or uncheck the opening page.'));
+  }
+  return fetch(detailsUrl, {
+    method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(details),
+  }).then(r => r.json().then(data => {
+    if (!r.ok) throw new Error(data.error || 'Could not save event details.');
+    return data;
+  }));
+}
+const saveDetailsBtn = document.getElementById('saveEventDetails');
+saveDetailsBtn.addEventListener('click', () => {
+  const status = document.getElementById('eventDetailsStatus');
+  status.textContent = 'Saving...';
+  saveEventDetails().then(() => { status.textContent = 'Page details saved.'; })
+    .catch(error => { status.textContent = error.message; });
+});
+const photoSelect = document.getElementById('couplePhoto');
+photoSelect.addEventListener('change', () => {
+  const preview = document.getElementById('eventPhotoPreview');
+  if (!photoSelect.value) {
+    preview.style.display = 'none';
+    preview.removeAttribute('src');
+    return;
+  }
+  preview.src = '""" + (f"{mount}/event-photo/" if mount else "/event-photo/") + """' +
+    encodeURIComponent(photoSelect.value) + '?t=' + Date.now();
+  preview.style.display = 'block';
+});
+function runExport() {
+  const status = document.getElementById('exportStatus');
+  status.textContent = 'Choose a destination folder in the dialog...';
+  const progressTimer = setInterval(() => {
+    fetch(progressUrl).then(r => r.json()).then(data => {
+      if (data.running && data.message) status.textContent = data.message;
+    }).catch(() => {});
+  }, 1000);
+  fetch(exportUrl, {method: 'POST'}).then(r => r.json()).then(data => {
+    clearInterval(progressTimer);
+    if (data.cancelled) {
+      status.textContent = '';
+      btn.disabled = false;
+      return;
+    }
+    if (data.ok) {
+      status.textContent =
+        'Exported ' + data.pages + ' pages to ' + data.out + '. Project data cleared -- returning to Setup to start a new project\\u2026';
+      setTimeout(() => { window.location.href = '/'; }, 2500);
+      return;
+    }
+    status.textContent = 'Failed: ' + data.error;
+    btn.disabled = false;
+  }).catch(() => {
+    clearInterval(progressTimer);
+    status.textContent = 'Export failed (network error).';
+    btn.disabled = false;
+  });
+}
 if (btn) {
   btn.addEventListener('click', () => {
     btn.disabled = true;
-    document.getElementById('exportStatus').textContent = 'Choose a destination folder in the dialog...';
-    const progressUrl = '""" + progress_path + """';
-    const progressTimer = setInterval(() => {
-      fetch(progressUrl).then(r => r.json()).then(data => {
-        if (data.running && data.message) {
-          document.getElementById('exportStatus').textContent = data.message;
-        }
-      }).catch(() => {});
-    }, 1000);
-    fetch('""" + mount + """/export', {method: 'POST'}).then(r => r.json()).then(data => {
-      clearInterval(progressTimer);
-      if (data.cancelled) {
-        document.getElementById('exportStatus').textContent = '';
-        btn.disabled = false;
-        return;
-      }
-      if (data.ok) {
-        document.getElementById('exportStatus').textContent =
-          'Exported ' + data.pages + ' pages to ' + data.out + '. Project data cleared -- returning to Setup to start a new project\\u2026';
-        setTimeout(() => { window.location.href = '/'; }, 2500);
-        return;
-      }
-      document.getElementById('exportStatus').textContent = 'Failed: ' + data.error;
-      btn.disabled = false;
-    }).catch(() => {
-      clearInterval(progressTimer);
-      document.getElementById('exportStatus').textContent = 'Export failed (network error).';
+    const status = document.getElementById('exportStatus');
+    status.textContent = 'Saving page details...';
+    saveEventDetails().then(runExport).catch(error => {
+      status.textContent = error.message;
       btn.disabled = false;
     });
   });
@@ -150,6 +264,7 @@ def make_handler(rendered_dir: str, spreads_path: str, db_path: str, exports_dir
     lock = threading.Lock()
     progress_lock = threading.Lock()
     progress_state = {"running": False, "message": ""}
+    event_details_path = os.path.join(exports_dir, "event_details.json")
 
     def _set_progress(message: str, running: bool = True) -> None:
         with progress_lock:
@@ -175,8 +290,28 @@ def make_handler(rendered_dir: str, spreads_path: str, db_path: str, exports_dir
             if self.path in ("/progress", "/export/progress"):
                 self._send_json(json.dumps(_get_progress()).encode("utf-8"))
                 return
+            request_path = urllib.parse.urlparse(self.path).path
+            if request_path.startswith("/event-photo/"):
+                photo_hash = urllib.parse.unquote(request_path[len("/event-photo/"):])
+                conn = connect(db_path)
+                try:
+                    row = conn.execute("SELECT path FROM photos WHERE file_hash = ?", (photo_hash,)).fetchone()
+                finally:
+                    conn.close()
+                if row is None or not Path(row[0]).is_file():
+                    self.send_response(404); self.end_headers(); return
+                with Image.open(row[0]) as source:
+                    image = ImageOps.exif_transpose(source).convert("RGB")
+                    image.thumbnail((640, 360), Image.LANCZOS)
+                    output = io.BytesIO()
+                    image.save(output, format="JPEG", quality=85)
+                self._send_bytes(output.getvalue(), "image/jpeg")
+                return
             if self.path == "/" or self.path == "":
-                body = _render_index(rendered_dir, spreads_path, _size(), _orientation(), style, mount, None)
+                body = _render_index(
+                    rendered_dir, spreads_path, _size(), _orientation(), style, mount, None,
+                    db_path, event_details_path,
+                )
                 self.send_response(200)
                 self.send_header("Content-Type", "text/html; charset=utf-8")
                 self.send_header("Content-Length", str(len(body)))
@@ -187,6 +322,56 @@ def make_handler(rendered_dir: str, spreads_path: str, db_path: str, exports_dir
             self.end_headers()
 
         def do_POST(self):
+            if self.path == "/event-details":
+                try:
+                    details = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))).decode("utf-8"))
+                except (json.JSONDecodeError, UnicodeDecodeError):
+                    self._send_json(b'{"error":"Invalid event details JSON."}', 400)
+                    return
+                if not isinstance(details, dict) or not isinstance(details.get("include"), bool):
+                    self._send_json(b'{"error":"Event details must include a boolean include value."}', 400)
+                    return
+                fields = ("function_name", "venue", "event_date", "event_time", "bride_name", "groom_name",
+                          "couple_photo_hash")
+                normalized = {"include": details["include"]}
+                for field in fields:
+                    value = details.get(field, "")
+                    if not isinstance(value, str):
+                        self._send_json(json.dumps({"error": f"{field} must be text."}).encode("utf-8"), 400)
+                        return
+                    max_length = 100 if field == "function_name" else (120 if field == "venue" else 80)
+                    if len(value) > max_length:
+                        self._send_json(
+                            json.dumps({"error": f"{field} exceeds {max_length} characters."}).encode("utf-8"), 400,
+                        )
+                        return
+                    normalized[field] = value
+                if normalized["include"] and (
+                    not normalized["function_name"].strip() or not normalized["couple_photo_hash"]
+                ):
+                    self._send_json(
+                        b'{"error":"Enter a function title and select a couple photo, or disable the opening page."}',
+                        400,
+                    )
+                    return
+                if normalized["couple_photo_hash"]:
+                    conn = connect(db_path)
+                    try:
+                        exists = conn.execute(
+                            "SELECT 1 FROM photos WHERE file_hash = ?",
+                            (normalized["couple_photo_hash"],),
+                        ).fetchone()
+                    finally:
+                        conn.close()
+                    if exists is None:
+                        self._send_json(b'{"error":"Selected couple photo was not found."}', 400)
+                        return
+                os.makedirs(os.path.dirname(event_details_path) or ".", exist_ok=True)
+                with open(event_details_path, "w", encoding="utf-8") as f:
+                    json.dump(normalized, f, indent=2)
+                self._send_json(b'{"ok":true}')
+                return
+
             if self.path != "/export":
                 self.send_response(404)
                 self.end_headers()
@@ -218,6 +403,22 @@ def make_handler(rendered_dir: str, spreads_path: str, db_path: str, exports_dir
                     os.makedirs(os.path.dirname(out_pdf) or ".", exist_ok=True)
                     current_size = _size()
                     current_orientation = _orientation()
+                    opening_page = None
+                    if Path(event_details_path).exists():
+                        with open(event_details_path, encoding="utf-8") as f:
+                            event_details = json.load(f)
+                        if event_details.get("include"):
+                            conn = connect(db_path)
+                            try:
+                                photo = conn.execute(
+                                    "SELECT path FROM photos WHERE file_hash = ?",
+                                    (event_details.get("couple_photo_hash"),),
+                                ).fetchone()
+                            finally:
+                                conn.close()
+                            if photo is None or not Path(photo[0]).is_file():
+                                raise RuntimeError("The selected opening-page couple photo is no longer available.")
+                            opening_page = {"details": event_details, "photo_path": photo[0]}
                     results = run_preflight(
                         rendered_dir, spreads_path, current_size, current_orientation,
                         on_progress=_set_progress,
@@ -235,9 +436,12 @@ def make_handler(rendered_dir: str, spreads_path: str, db_path: str, exports_dir
                             f"{len(failed)} spread(s) failed preflight ({sample}). "
                             "Re-run Render on the Spread Editor screen at the current print size/orientation, then export again."
                         )
-                    export_pdf(rendered_dir, spreads_path, out_pdf, skip_failed=False,
-                               size=current_size, orientation=current_orientation,
-                               preflight_results=results, on_progress=_set_progress)
+                    page_count = export_pdf(
+                        rendered_dir, spreads_path, out_pdf, skip_failed=False,
+                        size=current_size, orientation=current_orientation,
+                        preflight_results=results, on_progress=_set_progress,
+                        opening_page=opening_page, style_name=style,
+                    )
                     # Export succeeded and the PDF is safely outside exports_dir now -- clear
                     # the working project data (DB + exports/ folder: spreads.json,
                     # crops.json, rendered_spreads/) so the next project starts fresh, per
@@ -253,7 +457,7 @@ def make_handler(rendered_dir: str, spreads_path: str, db_path: str, exports_dir
                         size["size"] = ""
                         size["orientation"] = "landscape"
                     _set_progress("Export complete", False)
-                    resp = {"ok": True, "pages": len(results), "out": out_pdf}
+                    resp = {"ok": True, "pages": page_count, "out": out_pdf}
                 except Exception as e:
                     _set_progress("", False)
                     resp = {"ok": False, "error": str(e)}
