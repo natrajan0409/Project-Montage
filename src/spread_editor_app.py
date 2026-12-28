@@ -36,7 +36,7 @@ from crop_stage import apply_framing, compute_crop
 from db import connect
 from layout_geometry import DEFAULT_ORIENTATION, DEFAULT_SIZE, get_geometry
 from photo_effects import suggest_effect
-from qwen_stage import start_server, stop_server
+from qwen_stage import MODEL_LOCK, start_server, stop_server
 from render_stage import render_spread
 from spread_stage import effective_orientation
 from style_stage import DEFAULT_STYLE
@@ -496,6 +496,21 @@ document.querySelectorAll('.apply-effect, .clear-effect').forEach(button => {{
     }}).catch(() => {{ status.textContent = 'Request failed.'; }});
   }});
 }});
+const reviewFeedbackRaw = sessionStorage.getItem('albumReviewFeedback');
+if (reviewFeedbackRaw) {{
+  sessionStorage.removeItem('albumReviewFeedback');
+  try {{
+    const reviewFeedback = JSON.parse(reviewFeedbackRaw);
+    const chatInput = document.getElementById('chatInput');
+    if (reviewFeedback.spread === {spread_number} && chatInput && !chatInput.disabled) {{
+      chatInput.value = reviewFeedback.instruction || '';
+      document.getElementById('chatStatus').textContent =
+        'Approved reviewer feedback loaded. Review it, then click Ask to send it to the main model.';
+    }}
+  }} catch (error) {{
+    document.getElementById('chatStatus').textContent = 'Could not load album-review feedback.';
+  }}
+}}
 """)
     return web_theme.page_shell(
         "/editor/", f"Spread {spread_number}", f"{spread.get('layout')} &middot; {'locked' if locked else 'unlocked'}",
@@ -532,14 +547,21 @@ def make_handler(db_path: str, spreads_path: str, crops_path: str, out_dir: str,
     # engine_state (shared with app.py's /api/engine-status) tracks idle/loading/ready so
     # the nav bar's AI-engine indicator reflects this on-demand load.
     llama_proc = {"proc": None}
+    model_lock_held = {"value": False}
     if engine_state is None:
         engine_state = {}
 
     def _ensure_llama_server():
         if llama_proc["proc"] is None:
+            MODEL_LOCK.acquire()
+            model_lock_held["value"] = True
             engine_state["state"] = "loading"
             try:
                 llama_proc["proc"] = start_server()
+            except Exception:
+                MODEL_LOCK.release()
+                model_lock_held["value"] = False
+                raise
             finally:
                 engine_state["state"] = "ready" if llama_proc["proc"] is not None else "idle"
 
@@ -551,7 +573,12 @@ def make_handler(db_path: str, spreads_path: str, crops_path: str, out_dir: str,
         if proc is not None:
             llama_proc["proc"] = None
             engine_state["state"] = "idle"
-            stop_server(proc)
+            try:
+                stop_server(proc)
+            finally:
+                if model_lock_held["value"]:
+                    MODEL_LOCK.release()
+                    model_lock_held["value"] = False
 
     _llama_proc_ref = llama_proc
 

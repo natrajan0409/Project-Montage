@@ -16,6 +16,7 @@ import json
 import os
 import re
 import subprocess
+import threading
 import time
 from pathlib import Path
 
@@ -43,6 +44,7 @@ CONTEXT_SIZE = os.environ.get("ALBUM_STUDIO_QWEN_CONTEXT_SIZE", "2048")
 GPU_LAYERS = os.environ.get("ALBUM_STUDIO_QWEN_GPU_LAYERS", "12")
 PORT = 8090
 BASE_URL = f"http://127.0.0.1:{PORT}"
+MODEL_LOCK = threading.Lock()
 MAX_IMAGE_DIM = 1024  # downscale before sending -- full 5760x3840 originals are unnecessary
                        # for scene/event judgement and slow down inference a lot
 

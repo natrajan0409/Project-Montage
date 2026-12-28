@@ -1,7 +1,6 @@
-"""Phase 3 fifth slice: export screen (idea §19) -- print size/style at a glance,
-preflight check results, and a PDF export trigger. Wraps `export_pdf.py`'s existing
-`run_preflight`/`export_pdf` functions (no new preflight/export logic); this module is
-just the browser UI over them, consistent with the other Phase 3 apps.
+"""Export screen: optional local album review, event opening-page details, preflight,
+and PDF export. Wraps `export_pdf.py`'s existing `run_preflight`/`export_pdf` functions
+and keeps reviewer suggestions separate from any edits the user approves in the editor.
 
 Print size and design style are chosen at app startup (`--size`/`--style`, same flags
 `spread_editor_app.py` already takes for regenerate) rather than picked per-export here --
@@ -11,10 +10,12 @@ explains that, rather than offering a selector that would silently do nothing.
 """
 
 import argparse
+import atexit
 import io
 import html
 import json
 import os
+import sqlite3
 import threading
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -26,6 +27,10 @@ from db import connect
 import web_theme
 from export_pdf import export_pdf, run_preflight
 from layout_geometry import DEFAULT_ORIENTATION, DEFAULT_SIZE
+from review_stage import (
+    album_signature, checkpoint_signature, model_label, review_album, stop_review_server,
+    uses_separate_model,
+)
 from style_stage import DEFAULT_STYLE
 
 SIZES = ["12x18", "12x24", "12x30", "12x36"]
@@ -76,18 +81,202 @@ def _preflight_html(results: list[dict]) -> str:
     return "".join(rows)
 
 
+def _review_html(report: dict | None, spreads: list[dict] | None, editor_mount: str) -> str:
+    if report is None:
+        return '<p class="review-empty">No album review has been run yet.</p>'
+    if report.get("stale"):
+        return (
+            '<p class="review-empty">The album changed after this review. '
+            'Run the review again before sending its findings to the editor.</p>'
+        )
+    if not report.get("findings"):
+        return (
+            f'<p class="review-empty">Reviewed {report.get("reviewed_spreads", 0)} spreads; '
+            "no clear issues were found.</p>"
+        )
+    locked = {
+        spread["spread"]: spread.get("locked", False)
+        for spread in (spreads or [])
+    }
+    cards = []
+    for finding in report["findings"]:
+        number = finding["spread"]
+        slot = f" · {finding['slot']}" if finding.get("slot") else ""
+        finding_json = html.escape(json.dumps(finding, ensure_ascii=False), quote=True)
+        disabled = not editor_mount or locked.get(number, False)
+        button_text = (
+            "Unlock spread to send feedback" if locked.get(number, False)
+            else "Approve feedback &amp; open editor"
+        )
+        unlock_link = (
+            f'<a class="btn btn-outline btn-sm" href="{editor_mount}/spread/{number}">'
+            "Open spread to unlock</a>"
+            if editor_mount and locked.get(number, False) else ""
+        )
+        cards.append(f"""
+        <article class="review-finding">
+          <div class="review-heading">
+            <strong>Spread {number}{html.escape(slot)}</strong>
+            <span class="review-severity {html.escape(finding['severity'])}">{html.escape(finding['severity'])}</span>
+          </div>
+          <div class="review-category">{html.escape(finding['category'].replace('_', ' '))}</div>
+          <p><strong>Evidence:</strong> {html.escape(finding['evidence'])}</p>
+          <p><strong>Suggestion:</strong> {html.escape(finding['suggestion'])}</p>
+          <button type="button" class="btn btn-outline btn-sm send-review-feedback"
+                  data-finding="{finding_json}" {'disabled' if disabled else ''}>{button_text}</button>
+          {unlock_link}
+        </article>""")
+    model = html.escape(report.get("model", "local reviewer"))
+    reviewed = int(report.get("reviewed_spreads", 0))
+    timestamp = html.escape(report.get("reviewed_at", ""))
+    return (
+        f'<p class="review-empty">Reviewed {reviewed} spreads with {model}'
+        f'{" · " + timestamp if timestamp else ""}. Suggestions are not applied automatically.</p>'
+        + "".join(cards)
+    )
+
+
+def _stage_review_html(report_dir: str, db_path: str, spreads_path: str, rendered_dir: str,
+                       editor_mount: str) -> str:
+    directory = Path(report_dir)
+    if not directory.is_dir():
+        return '<p class="review-empty">No automatic stage reviews have run yet.</p>'
+    try:
+        with open(spreads_path, encoding="utf-8") as stream:
+            spreads = json.load(stream)
+    except FileNotFoundError:
+        spreads = []
+
+    photo_targets = {}
+    spread_targets = {}
+    spread_locks = {}
+    for spread in spreads:
+        number = spread.get("spread")
+        locked = spread.get("locked", False)
+        spread_locks[number] = locked
+        for slot, info in spread.get("slots", {}).items():
+            photo_targets[info.get("filename")] = (number, slot, locked)
+            spread_targets[(number, slot)] = locked
+
+    cards = []
+    for checkpoint in ("qwen", "spread"):
+        report_path = directory / f"{checkpoint}.json"
+        if not report_path.is_file():
+            continue
+        try:
+            with report_path.open(encoding="utf-8") as stream:
+                report = json.load(stream)
+            stale = report.get("signature") != checkpoint_signature(
+                checkpoint, db_path, spreads_path, rendered_dir,
+            )
+        except (OSError, ValueError, KeyError, sqlite3.Error) as exc:
+            cards.append(
+                f'<p class="review-empty">{html.escape(checkpoint.title())} checkpoint review '
+                f'could not be validated: {html.escape(str(exc))}</p>'
+            )
+            continue
+        timestamp = html.escape(report.get("reviewed_at", ""))
+        count = int(report.get("reviewed_items", 0))
+        findings = report.get("findings", [])
+        cards.append(
+            f'<p class="review-empty"><strong>{html.escape(checkpoint.title())} checkpoint</strong>'
+            f' · reviewed {count} items'
+            f'{" · " + timestamp if timestamp else ""}'
+            f'{" · STALE — rerun this checkpoint before using findings" if stale else ""}</p>'
+        )
+        if not findings:
+            cards.append('<p class="review-empty">No clear issues were found.</p>')
+            continue
+        for finding in findings:
+            number, slot, locked = None, None, False
+            target = ""
+            if checkpoint == "qwen":
+                filename = finding.get("filename", "")
+                match = photo_targets.get(filename)
+                target = f"Photo {filename}"
+                if match:
+                    number, slot, locked = match
+            else:
+                number = finding.get("spread")
+                slot = finding.get("slot")
+                target = f"Spread {number}" + (f" · {slot}" if slot else "")
+                locked = spread_targets.get((number, slot), spread_locks.get(number, False))
+                if not any(spread.get("spread") == number for spread in spreads):
+                    number = None
+            finding_for_editor = dict(finding)
+            finding_for_editor["spread"] = number
+            finding_for_editor["slot"] = slot
+            can_send = bool(editor_mount and number and not locked and not stale)
+            finding_json = html.escape(
+                json.dumps(finding_for_editor, ensure_ascii=False), quote=True,
+            )
+            button_text = (
+                "Unlock spread to send feedback" if locked
+                else "Photo is not in a spread" if not number
+                else "Review is stale" if stale
+                else "Approve feedback &amp; open editor"
+            )
+            cards.append(f"""
+            <article class="review-finding">
+              <div class="review-heading">
+                <strong>{html.escape(target)}</strong>
+                <span class="review-severity {html.escape(finding.get('severity', 'low'))}">{html.escape(finding.get('severity', ''))}</span>
+              </div>
+              <div class="review-category">{html.escape(finding.get('category', '').replace('_', ' '))}</div>
+              <p><strong>Evidence:</strong> {html.escape(finding.get('evidence', ''))}</p>
+              <p><strong>Suggestion:</strong> {html.escape(finding.get('suggestion', ''))}</p>
+              <button type="button" class="btn btn-outline btn-sm send-review-feedback"
+                      data-finding="{finding_json}" {'disabled' if not can_send else ''}>{button_text}</button>
+            </article>""")
+    return "".join(cards) if cards else '<p class="review-empty">No automatic stage reviews have run yet.</p>'
+
+
+def _read_review_report(report_path: str | None, spreads_path: str,
+                        rendered_dir: str) -> tuple[dict | None, list[dict] | None]:
+    if not report_path or not Path(report_path).exists():
+        return None, None
+    with open(report_path, encoding="utf-8") as stream:
+        report = json.load(stream)
+    if not Path(spreads_path).exists():
+        report["stale"] = True
+        return report, None
+    with open(spreads_path, encoding="utf-8") as stream:
+        spreads = json.load(stream)
+    report["stale"] = report.get("signature") != album_signature(spreads_path, rendered_dir)
+    return report, spreads
+
+
 def _render_index(rendered_dir: str, spreads_path: str, size: str, orientation: str, style: str,
                    mount: str, message: str | None, db_path: str | None = None,
-                   event_details_path: str | None = None) -> bytes:
+                   event_details_path: str | None = None,
+                   review_report_path: str | None = None,
+                   review_status: dict | None = None,
+                   stage_review_dir: str | None = None) -> bytes:
     results = run_preflight(rendered_dir, spreads_path, size, orientation) if Path(spreads_path).exists() else []
     passed = sum(1 for r in results if r.get("ok"))
     can_export = bool(results)
+    can_review = bool(results) and all(Path(r["path"]).is_file() for r in results)
     event_details = {}
     if event_details_path and Path(event_details_path).exists():
         with open(event_details_path, encoding="utf-8") as f:
             event_details = json.load(f)
     event_photo_hash = event_details.get("couple_photo_hash", "")
     photo_options = _event_photo_options(db_path, event_photo_hash)
+    review_report, review_spreads = _read_review_report(review_report_path, spreads_path, rendered_dir)
+    editor_mount = "/editor" if mount else ""
+    stage_review_html = _stage_review_html(
+        stage_review_dir or str(Path(rendered_dir).parent / "stage_reviews"),
+        db_path or "", spreads_path, rendered_dir, editor_mount,
+    )
+    review_status = review_status or {"running": False, "message": ""}
+    review_start_path = f"{mount}/review/start" if mount else "/review/start"
+    review_status_path = f"{mount}/review/status" if mount else "/review/status"
+    review_model_note = (
+        "Using a separate local reviewer model."
+        if uses_separate_model()
+        else "Using the configured Qwen model. Set ALBUM_STUDIO_REVIEW_MODEL and "
+             "ALBUM_STUDIO_REVIEW_MMPROJ to use a separate, smaller local vision model."
+    )
     extra_head = """
 <style>
 .preflight-row{display:flex;align-items:flex-start;gap:10px;padding:9px 0;border-bottom:1px solid var(--border-soft);font-size:12.5px;}
@@ -104,6 +293,16 @@ form.config input[type=text]{flex:1;min-width:220px;}
 .event-grid label{display:flex;flex-direction:column;gap:4px;font-size:12px;color:var(--text-muted);}
 .event-grid input,.event-grid select{width:100%;}
 #eventPhotoPreview{max-width:320px;max-height:180px;object-fit:contain;border-radius:8px;margin-top:10px;}
+.review-finding{border-top:1px solid var(--border-soft);padding:12px 0;font-size:12.5px;}
+.review-finding p{margin:6px 0;color:var(--text-muted);}
+.review-heading{display:flex;gap:10px;align-items:center;}
+.review-severity{font-size:10px;font-weight:700;text-transform:uppercase;border-radius:999px;padding:3px 8px;background:var(--brown-soft);color:var(--brown);}
+.review-severity.high{background:var(--danger-soft);color:var(--danger);}
+.review-severity.low{background:var(--border-soft);color:var(--text-faint);}
+.review-category{font-size:11px;color:var(--text-faint);text-transform:capitalize;margin-top:3px;}
+.review-empty{font-size:12.5px;color:var(--text-faint);}
+.btn-sm{padding:5px 10px;font-size:11.5px;}
+#reviewStatus{font-size:12.5px;color:var(--emerald-strong);margin-left:8px;}
 </style>"""
     message_html = f'<p style="color:var(--emerald-strong);font-weight:600;">{html.escape(message)}</p>' if message else ""
     body = f"""
@@ -141,6 +340,26 @@ form.config input[type=text]{flex:1;min-width:220px;}
 </div>
 
 <div class="card" style="padding:18px 20px;">
+  <div class="section-title" style="margin-bottom:10px;">Optional album QA review</div>
+  <p style="font-size:12px;color:var(--text-faint);">Review all rendered spreads locally in small batches.
+  The reviewer reports evidence and suggestions; it does not edit photos or change the album automatically.</p>
+  <p style="font-size:11.5px;color:var(--text-faint);">{html.escape(review_model_note)}</p>
+  <button type="button" id="reviewBtn" class="btn btn-outline"
+          {'disabled' if not can_review or review_status.get('running') else ''}
+          data-running="{'true' if review_status.get('running') else 'false'}">Review all rendered spreads</button>
+  <span id="reviewStatus" aria-live="polite">{html.escape(review_status.get('message', ''))}
+  {html.escape(review_status.get('error', ''))}</span>
+  <div id="reviewFindings">{_review_html(review_report, review_spreads, editor_mount)}</div>
+</div>
+
+<div class="card" style="padding:18px 20px;">
+  <div class="section-title" style="margin-bottom:10px;">Automatic checkpoint reviews</div>
+  <p style="font-size:12px;color:var(--text-faint);">Local reviews run after Qwen analysis, spread planning, and rendering.
+  They do not change the album. Approve a finding to send it to the editor, then review the model's proposal before applying it.</p>
+  <div id="stageReviewFindings">{stage_review_html}</div>
+</div>
+
+<div class="card" style="padding:18px 20px;">
   <div class="section-title" style="margin-bottom:10px;">Preflight check ({passed} / {len(results)} passed)</div>
   {_preflight_html(results)}
 </div>
@@ -161,6 +380,8 @@ const btn = document.getElementById('exportBtn');
 const detailsUrl = '""" + details_path + """';
 const exportUrl = '""" + export_path + """';
 const progressUrl = '""" + progress_path + """';
+const reviewStartUrl = '""" + review_start_path + """';
+const reviewStatusUrl = '""" + review_status_path + """';
 function eventDetailsPayload() {
   return {
     include: document.getElementById('includeOpeningPage').checked,
@@ -244,6 +465,57 @@ if (btn) {
     });
   });
 }
+function pollReviewStatus() {
+  fetch(reviewStatusUrl).then(r => r.json()).then(data => {
+    const reviewStatus = document.getElementById('reviewStatus');
+    reviewStatus.textContent = data.message || '';
+    if (data.running) {
+      setTimeout(pollReviewStatus, 1000);
+      return;
+    }
+    document.getElementById('reviewBtn').disabled = false;
+    if (data.error) {
+      reviewStatus.textContent = 'Review failed: ' + data.error;
+      return;
+    }
+    if (data.completed) window.location.reload();
+  }).catch(error => {
+    document.getElementById('reviewStatus').textContent = 'Could not read review progress.';
+    document.getElementById('reviewBtn').disabled = false;
+  });
+}
+const reviewBtn = document.getElementById('reviewBtn');
+if (reviewBtn) {
+  reviewBtn.addEventListener('click', () => {
+    reviewBtn.disabled = true;
+    document.getElementById('reviewStatus').textContent = 'Starting local reviewer...';
+    fetch(reviewStartUrl, {method: 'POST'}).then(r => r.json().then(data => {
+      if (!r.ok) throw new Error(data.error || 'Could not start album review.');
+      pollReviewStatus();
+    })).catch(error => {
+      document.getElementById('reviewStatus').textContent = error.message;
+      reviewBtn.disabled = false;
+    });
+  });
+  if (reviewBtn.dataset.running === 'true') pollReviewStatus();
+}
+document.querySelectorAll('.send-review-feedback').forEach(button => {
+  button.addEventListener('click', () => {
+    const finding = JSON.parse(button.dataset.finding);
+    const instruction = [
+      'A local album reviewer flagged this issue. I approve checking it; consider it carefully but do not change the album unless I approve the proposed edit.',
+      'Category: ' + finding.category,
+      finding.filename ? 'Target photo: ' + finding.filename : '',
+      'Evidence: ' + finding.evidence,
+      'Approved suggestion to consider: ' + finding.suggestion,
+      'Only propose an editor-supported change if it addresses this issue; do not claim to change photo metadata. I will approve any proposed edit separately.',
+    ].join('\\n');
+    sessionStorage.setItem('albumReviewFeedback', JSON.stringify({
+      spread: finding.spread, instruction: instruction,
+    }));
+    window.location.href = '""" + editor_mount + """/spread/' + finding.spread;
+  });
+});
 """)
     return web_theme.page_shell(
         "/export/", "Export", "Print size, preflight, and PDF export", body, extra_head, extra_script,
@@ -264,7 +536,12 @@ def make_handler(rendered_dir: str, spreads_path: str, db_path: str, exports_dir
     lock = threading.Lock()
     progress_lock = threading.Lock()
     progress_state = {"running": False, "message": ""}
+    review_status_lock = threading.Lock()
+    review_status = {
+        "running": False, "completed": False, "message": "", "error": "", "proc": None,
+    }
     event_details_path = os.path.join(exports_dir, "event_details.json")
+    review_report_path = os.path.join(exports_dir, "album_review.json")
 
     def _set_progress(message: str, running: bool = True) -> None:
         with progress_lock:
@@ -275,7 +552,65 @@ def make_handler(rendered_dir: str, spreads_path: str, db_path: str, exports_dir
         with progress_lock:
             return dict(progress_state)
 
+    def _get_review_status() -> dict:
+        with review_status_lock:
+            if (
+                review_status["completed"] and not review_status["error"]
+                and not Path(review_report_path).exists()
+            ):
+                review_status.update({
+                    "completed": False, "message": "", "error": "",
+                })
+            return {
+                key: value for key, value in review_status.items()
+                if key != "proc"
+            }
+
+    def _set_review_server(proc) -> None:
+        with review_status_lock:
+            review_status["proc"] = proc
+
+    def _review_progress(message: str) -> None:
+        with review_status_lock:
+            review_status["message"] = message
+
+    def _run_review() -> None:
+        from project_app import _finish_album_review
+
+        try:
+            report = review_album(
+                db_path, spreads_path, rendered_dir, review_report_path,
+                on_progress=_review_progress,
+                on_server_started=_set_review_server,
+            )
+            with review_status_lock:
+                review_status["completed"] = True
+                review_status["message"] = (
+                    f"Review complete: {report['reviewed_spreads']} spreads, "
+                    f"{len(report['findings'])} suggestions."
+                )
+        except Exception as exc:
+            with review_status_lock:
+                review_status["completed"] = True
+                review_status["error"] = str(exc)
+                review_status["message"] = "Album review failed."
+        finally:
+            _set_review_server(None)
+            with review_status_lock:
+                review_status["running"] = False
+            _finish_album_review()
+
+    def _stop_review_server_at_exit() -> None:
+        with review_status_lock:
+            proc = review_status["proc"]
+        if proc is not None:
+            stop_review_server(proc)
+
+    atexit.register(_stop_review_server_at_exit)
+
     class Handler(BaseHTTPRequestHandler):
+        review_state = review_status
+
         def log_message(self, fmt, *args):
             pass
 
@@ -286,11 +621,21 @@ def make_handler(rendered_dir: str, spreads_path: str, db_path: str, exports_dir
             self.end_headers()
             self.wfile.write(body)
 
+        def _send_bytes(self, body: bytes, content_type: str, status: int = 200):
+            self.send_response(status)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
         def do_GET(self):
             if self.path in ("/progress", "/export/progress"):
                 self._send_json(json.dumps(_get_progress()).encode("utf-8"))
                 return
             request_path = urllib.parse.urlparse(self.path).path
+            if request_path == "/review/status":
+                self._send_json(json.dumps(_get_review_status()).encode("utf-8"))
+                return
             if request_path.startswith("/event-photo/"):
                 photo_hash = urllib.parse.unquote(request_path[len("/event-photo/"):])
                 conn = connect(db_path)
@@ -310,7 +655,8 @@ def make_handler(rendered_dir: str, spreads_path: str, db_path: str, exports_dir
             if self.path == "/" or self.path == "":
                 body = _render_index(
                     rendered_dir, spreads_path, _size(), _orientation(), style, mount, None,
-                    db_path, event_details_path,
+                    db_path, event_details_path, review_report_path, _get_review_status(),
+                    str(Path(exports_dir) / "stage_reviews"),
                 )
                 self.send_response(200)
                 self.send_header("Content-Type", "text/html; charset=utf-8")
@@ -322,7 +668,8 @@ def make_handler(rendered_dir: str, spreads_path: str, db_path: str, exports_dir
             self.end_headers()
 
         def do_POST(self):
-            if self.path == "/event-details":
+            request_path = urllib.parse.urlparse(self.path).path
+            if request_path == "/event-details":
                 try:
                     details = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))).decode("utf-8"))
                 except (json.JSONDecodeError, UnicodeDecodeError):
@@ -372,12 +719,58 @@ def make_handler(rendered_dir: str, spreads_path: str, db_path: str, exports_dir
                 self._send_json(b'{"ok":true}')
                 return
 
-            if self.path != "/export":
+            if request_path == "/review/start":
+                if not Path(spreads_path).is_file():
+                    self._send_json(b'{"error":"Generate the storyboard and render spreads before reviewing."}', 409)
+                    return
+                with lock:
+                    with review_status_lock:
+                        if review_status["running"]:
+                            self._send_json(b'{"error":"Album review is already running."}', 409)
+                            return
+                    from project_app import _start_album_review
+                    if not _start_album_review():
+                        self._send_json(
+                            b'{"error":"Another pipeline stage is running. Wait for it to finish before reviewing."}',
+                            409,
+                        )
+                        return
+                    with review_status_lock:
+                        review_status.update({
+                            "running": True, "completed": False, "message": "Preparing review batches...",
+                            "error": "", "proc": None,
+                        })
+                    thread = threading.Thread(target=_run_review, daemon=True)
+                    try:
+                        thread.start()
+                    except RuntimeError as exc:
+                        with review_status_lock:
+                            review_status.update({
+                                "running": False, "completed": True, "message": "",
+                                "error": f"Could not start album review: {exc}", "proc": None,
+                            })
+                        from project_app import _finish_album_review
+                        _finish_album_review()
+                        self._send_json(
+                            json.dumps({"error": f"Could not start album review: {exc}"}).encode("utf-8"),
+                            500,
+                        )
+                        return
+                self._send_json(b'{"ok":true}', 202)
+                return
+
+            if request_path != "/export":
                 self.send_response(404)
                 self.end_headers()
                 return
 
             with lock:
+                if _get_review_status()["running"]:
+                    self._send_json(
+                        b'{"error":"Wait for album review to finish before exporting."}',
+                        409,
+                    )
+                    return
                 try:
                     _set_progress("Choose a destination for the PDF...")
                     # Single native "Save As" dialog, per user request (2026-09-01): pick

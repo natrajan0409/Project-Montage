@@ -78,6 +78,12 @@ See [Roadmap](#roadmap--current-status) for exactly what's done vs. planned.
   suggestions nor their application changes the original photo.
 - **Optional event opening page.** Add a function title, venue, date/time, bride/groom
   names, and one selected couple photo before the album spreads, or leave it out.
+- **Automatic local checkpoint reviewer.** After Qwen analysis it checks candidate
+  photos and their annotations; after spread planning it checks the selected source
+  photos; after rendering it checks the finished pages. Findings never change the album
+  automatically. Approve a finding in Export to send it to the editor, then review and
+  approve the editor model's proposal separately. Review requests go only to local
+  `llama-server`.
 - **Multiple design styles** (modern minimal, luxury wedding, editorial, documentary),
   separate from layout, so changing style never touches slot geometry.
 - **Editable, not a black box.** Every spread can be locked, regenerated individually or
@@ -132,11 +138,11 @@ button, so you work through the app screen by screen rather than watching one lo
 
 ```
 Setup:          import → burst/duplicate detection → quality scoring
-                → Qwen2.5-VL understanding → shortlist
-Storyboard:     spread layout planning
+                → Qwen2.5-VL understanding → local review → shortlist
+Storyboard:     spread layout planning → local review
 People:         face detection → people clustering
-Spread Editor:  intelligent cropping → render spreads
-Export:         preflight check → save-as PDF export (always manual, never a "stage")
+Spread Editor:  intelligent cropping → render spreads → local review
+Export:         optional full-album review → preflight check → save-as PDF export
 ```
 
 Only one stage subprocess can run at a time across the whole app; starting a stage while
@@ -150,10 +156,15 @@ never touched.
 Every stage reads/writes a single local SQLite database (`cache/project_full.db`) plus a
 couple of JSON files (`exports/spreads.json`, `exports/crops.json`) that describe the
 current storyboard and crop choices — nothing is baked into rendered pixels until the
-render step, so re-ordering, re-styling, or re-cropping never means starting over. The app
-wipes the database and exports folder on every launch, so it always starts from a clean
-slate (your source photo folder is never touched) — the same "Stop & Clear Project"
-control available from any screen mid-session does the same wipe on demand. If chosen
+render step, so re-ordering, re-styling, or re-cropping never means starting over. By
+default the app wipes the database and exports folder on launch so it starts from a clean
+slate (your source photo folder is never touched). Use `run_album_studio.bat --resume` to
+reopen an existing project without that startup clear; resume requires the existing DB and
+exports directory. Source-folder and print-size/orientation selections are session
+settings, so reselect them if needed. Review checkpoints with existing inputs offer a
+Run review button after restart, so a review can be retried without rerunning earlier
+pipeline stages. The same "Stop & Clear Project" control available from any screen
+mid-session still wipes the project on demand. If chosen
 print size/orientation ever drifts out of sync with what was actually rendered (e.g. size
 changed after rendering, without re-rendering), Export's preflight check reports which
 spreads are stale and tells you to re-render before it will let you export.
@@ -220,16 +231,35 @@ When describing posed portraits, Qwen also classifies whether people appear to b
 at the camera. This is only a gentle shortlist preference: photos labeled as candid or
 looking away are not scored down.
 
-If you use a database created by an earlier version, the next Qwen run will revisit
-previously analyzed candidates that do not yet have this classification. That run can take
-as long as the original analysis; it starts only when you start the Qwen stage, not when
-the app launches.
-
 As a rough hardware-specific reference, a Qwen2.5-VL 3B Q4_K_M run on a 4 GB GTX 1650
 processed its first 50 candidates in about 15 minutes, including model startup. Image
 complexity, GPU load, and server startup affect the rate; several hundred candidates can
 take hours. Use the live stage progress and ETA in the app for the current run. ETA is an
 estimate and can change as more photos are processed.
+
+Automatic checkpoint reviews run after Qwen analysis, spread planning, and rendering.
+The first checks Qwen's analyzed candidate photos and annotations; the second checks the
+selected source photos in each planned spread; the third checks all rendered pages in
+contact-sheet batches. These extra local-model passes add processing time. Progress
+includes processed batches/spreads, remaining work, and an ETA. The Export screen also
+offers an optional full-album review rerun. Findings never change the album automatically:
+approve a finding to prefill a request in the Spread Editor, let the main model propose
+an edit, then approve that edit separately. Reviewer requests stay local and the model
+loads only when a review checkpoint runs or you start a manual review.
+
+By default, the reviewer reuses the configured Qwen model. To use a separate local
+vision model, set these environment variables before launching Album Studio:
+
+```powershell
+$env:ALBUM_STUDIO_REVIEW_MODEL = "E:\models\your-small-vision-model.gguf"
+$env:ALBUM_STUDIO_REVIEW_MMPROJ = "E:\models\your-small-vision-mmproj.gguf"
+run_album_studio.bat
+```
+
+The reviewer model and its mmproj must be compatible with your `llama.cpp` build. It
+uses the existing GPU-layer and context settings unless you also set
+`ALBUM_STUDIO_REVIEW_GPU_LAYERS` or `ALBUM_STUDIO_REVIEW_CONTEXT_SIZE`. The app runs one
+local model at a time to avoid loading both models onto the GPU together.
 
 For a small inference check, run the Qwen stage with `--limit 5`:
 
@@ -250,6 +280,12 @@ Start button:
 
 ```bash
 run_album_studio.bat
+```
+
+To reopen the existing DB and exports after restarting, without clearing them:
+
+```bash
+run_album_studio.bat --resume
 ```
 
 or from any shell:
@@ -294,7 +330,9 @@ Start button (a screen is greyed out in the step bar until its data exists):
   what that screen controls (e.g. "use 12x24 landscape" on Setup, "merge person 5 and
   person 8 as Groom" on People, "move spread 4 to the end" on Storyboard) and approve or
   discard what it proposes before it's applied.
-- **Export** — optionally fill in the opening-page event details and choose a couple photo,
+- **Export** — optionally review all rendered spreads; approve a finding to send it to
+  the Spread Editor as context for the main model (which proposes, but does not apply, an
+  edit). Optionally fill in the opening-page event details and choose a couple photo,
   check the preflight results (resolution, missing assets), then click Export: a native
   Save As dialog lets you name the PDF and choose where it goes. After a
   successful export, the working project database and exports folder are wiped
@@ -318,7 +356,8 @@ src/                   All application code (stdlib http.server web app + pipeli
   export_app.py          Export screen
   import_stage.py, burst_stage.py, quality_stage.py, qwen_stage.py,
   shortlist_stage.py, spread_stage.py, face_stage.py, person_cluster_stage.py,
-  crop_stage.py, render_stage.py, photo_effects.py, event_page.py, export_pdf.py
+  crop_stage.py, render_stage.py, photo_effects.py, event_page.py, review_stage.py,
+  export_pdf.py
                           The pipeline stages, each also runnable standalone
   progress.py             Shared progress counts, elapsed-time, ETA reporting
   conversation_stage.py  Qwen-VL prompt building + op validation for chat editing

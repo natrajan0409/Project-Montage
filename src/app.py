@@ -8,10 +8,9 @@ run on a private localhost-only port in a background thread; this module's own s
 the only one bound to a port the user actually navigates to, and reverse-proxies each
 request to the right internal server by path prefix.
 
-The Qwen-VL model itself is never started here -- it only ever starts on demand, either
-when the pipeline reaches the Qwen stage (`project_app`'s existing subprocess-per-stage
-design) or when the spread editor's chat is first used (`spread_editor_app`'s lazy
-`start_server()` call) -- launching this app does not load any AI model.
+The Qwen-VL and optional local reviewer models are only started on demand: for the Qwen
+stage, configured checkpoint reviews, editor chat, or an explicit Export-screen review.
+Launching this app loads no model.
 """
 
 import argparse
@@ -79,7 +78,7 @@ ROUTES = [
 ]
 
 
-def make_router(engine_state: dict):
+def make_router(engine_state: dict, review_state: dict | None = None):
     class Router(BaseHTTPRequestHandler):
         def log_message(self, fmt, *args):
             pass
@@ -99,8 +98,11 @@ def make_router(engine_state: dict):
         def _engine_status(self):
             with project_app._jobs_lock:
                 qwen_running = project_app._jobs.get("qwen", {}).get("running", False)
+            with project_app._review_lock:
+                checkpoint_review_running = project_app._review_state["running"]
             editor_state = engine_state.get("state", "idle")
-            if qwen_running or editor_state == "loading":
+            review_running = bool(review_state and review_state.get("running"))
+            if qwen_running or checkpoint_review_running or editor_state == "loading" or review_running:
                 state = "loading"
             elif editor_state == "ready":
                 state = "ready"
@@ -122,14 +124,27 @@ def make_router(engine_state: dict):
     return Router
 
 
+def _prepare_project_data(db_path: str, exports_dir: str, resume: bool) -> None:
+    if not resume:
+        project_app._wipe_project(db_path, exports_dir)
+        return
+    if not Path(db_path).is_file():
+        raise FileNotFoundError(
+            f"Cannot resume: project database does not exist: {db_path}"
+        )
+    if not Path(exports_dir).is_dir():
+        raise FileNotFoundError(
+            f"Cannot resume: project exports directory does not exist: {exports_dir}"
+        )
+    print("Resuming existing project data; startup clear skipped.")
+
+
 def run(db_path: str, exports_dir: str, source_dir: str, spreads_path: str, crops_path: str,
-        rendered_dir: str, out_pdf: str, size: str, style: str, port: int, open_browser: bool = True) -> None:
-    # Every launch starts from a clean slate, per user request (2026-09-02): "when starting
-    # the app, it should run the new project script to make sure it is starting fresh." This
-    # is the same wipe the in-app "New Project" button performs (DB + exports dir deleted;
-    # your source photo folder is never touched) -- that button still exists for wiping mid-
-    # session without restarting the process.
-    project_app._wipe_project(db_path, exports_dir)
+        rendered_dir: str, out_pdf: str, size: str, style: str, port: int, open_browser: bool = True,
+        resume: bool = False) -> None:
+    # Normal launches start clean; --resume skips this startup wipe while the in-app "New
+    # Project" button remains available for wiping DB and exports mid-session.
+    _prepare_project_data(db_path, exports_dir, resume)
 
     engine_state: dict = {"state": "idle"}
     # Shared with project_app's Setup screen: the print size chosen there (hard-gated
@@ -156,13 +171,18 @@ def run(db_path: str, exports_dir: str, source_dir: str, spreads_path: str, crop
     )
     export = ThreadingHTTPServer(
         ("127.0.0.1", _PORT_EXPORT),
-        export_app.make_handler(rendered_dir, spreads_path, db_path, exports_dir, project_state, style, "/export"),
+        export_app.make_handler(
+            rendered_dir, spreads_path, db_path, exports_dir, project_state, style, "/export",
+        ),
     )
 
     for s in (dashboard, people, storyboard, editor, export):
         _start_background(s)
 
-    router = ThreadingHTTPServer(("127.0.0.1", port), make_router(engine_state))
+    router = ThreadingHTTPServer(
+        ("127.0.0.1", port),
+        make_router(engine_state, export.RequestHandlerClass.review_state),
+    )
     url = f"http://127.0.0.1:{port}/"
 
     _shutdown_done = {"done": False}
@@ -225,6 +245,11 @@ if __name__ == "__main__":
     parser.add_argument("--style", default=DEFAULT_STYLE)
     parser.add_argument("--port", type=int, default=8000)
     parser.add_argument("--no-browser", action="store_true")
+    parser.add_argument(
+        "--resume",
+        action="store_true",
+        help="Preserve and resume the existing database and exports instead of clearing them",
+    )
     args = parser.parse_args()
 
     # Every stage subprocess runs with cwd=project_app.REPO_ROOT regardless of where this
@@ -243,4 +268,4 @@ if __name__ == "__main__":
 
     run(_abs(args.db), _abs(args.exports), args.source_dir, _abs(args.spreads), _abs(args.crops),
         _abs(args.rendered_dir), _abs(args.out_pdf), args.size, args.style, args.port,
-        open_browser=not args.no_browser)
+        open_browser=not args.no_browser, resume=args.resume)

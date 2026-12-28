@@ -39,7 +39,7 @@ import web_theme
 from conversation_stage import propose_setup_edits
 from db import connect
 from layout_geometry import ORIENTATIONS, PRINT_SIZE_LABELS, PRINT_SIZES
-from qwen_stage import start_server, stop_server
+from qwen_stage import MODEL_LOCK, start_server, stop_server
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SRC_DIR = REPO_ROOT / "src"
@@ -50,9 +50,11 @@ STAGES = [
     {"key": "burst", "label": "Burst / duplicate detection", "script": "burst_stage.py"},
     {"key": "quality", "label": "Quality scoring", "script": "quality_stage.py"},
     {"key": "qwen", "label": "Qwen2.5-VL understanding", "script": "qwen_stage.py"},
+    {"key": "review_qwen", "label": "Review Qwen results", "review_checkpoint": "qwen"},
     {"key": "shortlist", "label": "Shortlist", "script": "shortlist_stage.py"},
     {"key": "spread", "label": "Spread layout planning", "script": "spread_stage.py",
      "extra_args": ["--out", "{exports}/spreads.json"]},
+    {"key": "review_spread", "label": "Review spread plan", "review_checkpoint": "spread"},
     {"key": "face", "label": "Face detection", "script": "face_stage.py",
      "extra_args": ["--spreads", "{exports}/spreads.json"]},
     {"key": "person_cluster", "label": "People clustering", "script": "person_cluster_stage.py"},
@@ -62,6 +64,7 @@ STAGES = [
     {"key": "render", "label": "Render spreads", "script": "render_stage.py",
      "extra_args": ["--spreads", "{exports}/spreads.json", "--crops", "{exports}/crops.json",
                      "--out-dir", "{exports}/rendered_spreads", "--size", "{size}", "--orientation", "{orientation}"]},
+    {"key": "review_render", "label": "Review finished pages", "review_checkpoint": "render"},
 ]
 STAGE_BY_KEY = {s["key"]: s for s in STAGES}
 STAGE_KEYS = [s["key"] for s in STAGES]
@@ -71,10 +74,10 @@ MAX_LOG_LINES = 300
 # pipeline stages to the relevant step page" instead of one Dashboard listing all ten.
 # This mirrors the checkpoint boundaries the pipeline already had (spread -> review in
 # Storyboard; face/person_cluster -> review in People; crop/render -> review in Editor).
-SETUP_STAGES = ["import", "burst", "quality", "qwen", "shortlist"]
-STORYBOARD_STAGES = ["spread"]
+SETUP_STAGES = ["import", "burst", "quality", "qwen", "review_qwen", "shortlist"]
+STORYBOARD_STAGES = ["spread", "review_spread"]
 PEOPLE_STAGES = ["face", "person_cluster"]
-EDITOR_STAGES = ["crop", "render"]
+EDITOR_STAGES = ["crop", "render", "review_render"]
 SIZE_REQUIRED_STAGES = {"crop", "render"}
 
 _jobs_lock = threading.Lock()
@@ -82,6 +85,8 @@ _jobs: dict[str, dict] = {}  # key -> {"running", "returncode", "lines", "starte
 
 _proc_lock = threading.Lock()
 _current_proc = {"proc": None, "key": None}
+_review_lock = threading.Lock()
+_review_state = {"running": False}
 
 # One Start/Pause per step screen, chaining that step's stages in order (2026-09-02, user
 # request -- "each stage doesn't need it's own start and pause button... stages in each
@@ -92,12 +97,31 @@ _group_lock = threading.Lock()
 _group_state = {"running": False, "keys": [], "pause_requested": False, "stop_requested": False}
 
 
-def _any_running() -> bool:
+def _pipeline_running() -> bool:
     with _proc_lock:
         proc_busy = _current_proc["proc"] is not None
     with _group_lock:
         group_busy = _group_state["running"]
     return proc_busy or group_busy
+
+
+def _any_running() -> bool:
+    with _review_lock:
+        review_busy = _review_state["running"]
+    return review_busy or _pipeline_running()
+
+
+def _start_album_review() -> bool:
+    with _review_lock:
+        if _review_state["running"] or _pipeline_running():
+            return False
+        _review_state["running"] = True
+        return True
+
+
+def _finish_album_review() -> None:
+    with _review_lock:
+        _review_state["running"] = False
 
 
 def _project_status(db_path: str, exports_dir: str) -> dict:
@@ -139,13 +163,82 @@ def _run_stage_blocking(key: str, db_path: str, exports_dir: str, source_dir: st
     and _current_proc live. Returns the process return code (negative if terminated)."""
     stage = STAGE_BY_KEY[key]
     Path(exports_dir).mkdir(parents=True, exist_ok=True)
-    script_path = SRC_DIR / stage["script"]
-    args = _build_args(stage, db_path, exports_dir, source_dir, size, orientation)
-    cmd = [sys.executable, str(script_path), *args]
+    if stage.get("review_checkpoint"):
+        cmd = ["automatic local review", stage["review_checkpoint"]]
+    else:
+        script_path = SRC_DIR / stage["script"]
+        args = _build_args(stage, db_path, exports_dir, source_dir, size, orientation)
+        cmd = [sys.executable, str(script_path), *args]
 
     with _jobs_lock:
         _jobs[key] = {"running": True, "returncode": None, "interrupted": False,
-                       "lines": [f"$ {' '.join(cmd)}"], "started_at": time.time()}
+                       "nonblocking_failure": False, "lines": [f"$ {' '.join(cmd)}"],
+                       "started_at": time.time()}
+
+    if stage.get("review_checkpoint"):
+        checkpoint = stage["review_checkpoint"]
+
+        def _append_review_line(line: str) -> None:
+            with _jobs_lock:
+                job = _jobs[key]
+                job["lines"].append(line)
+                if len(job["lines"]) > MAX_LOG_LINES:
+                    job["lines"] = job["lines"][-MAX_LOG_LINES:]
+
+        review_claimed = False
+        returncode = -1
+        try:
+            from review_stage import review_checkpoint
+
+            with _review_lock:
+                if _review_state["running"]:
+                    raise RuntimeError("Another local review is already running.")
+                _review_state["running"] = True
+                review_claimed = True
+            report_path = (
+                Path(exports_dir) / "album_review.json"
+                if checkpoint == "render"
+                else Path(exports_dir) / "stage_reviews" / f"{checkpoint}.json"
+            )
+            report = review_checkpoint(
+                checkpoint,
+                db_path,
+                str(Path(exports_dir) / "spreads.json"),
+                str(Path(exports_dir) / "rendered_spreads"),
+                str(report_path),
+                on_progress=_append_review_line,
+            )
+            reviewed_count = report.get("reviewed_items", report.get("reviewed_spreads", 0))
+            reviewed_unit = "photos" if checkpoint == "qwen" else "spreads"
+            _append_review_line(
+                f"Review complete: {reviewed_count} {reviewed_unit}, "
+                f"{len(report['findings'])} suggestions. Report: {report_path}"
+            )
+            for finding in report["findings"]:
+                target = (
+                    f"photo {finding['filename']}" if finding.get("filename")
+                    else f"spread {finding['spread']}" + (
+                        f" / {finding['slot']}" if finding.get("slot") else ""
+                    )
+                )
+                _append_review_line(
+                    f"Suggestion ({finding['severity']}) for {target}: "
+                    f"{finding['evidence']} Suggestion: {finding['suggestion']}"
+                )
+            returncode = 0
+        except Exception as exc:
+            _append_review_line(f"ERROR automatic {checkpoint} review failed: {exc}")
+            returncode = -1
+            with _jobs_lock:
+                _jobs[key]["nonblocking_failure"] = True
+        finally:
+            if review_claimed:
+                with _review_lock:
+                    _review_state["running"] = False
+            with _jobs_lock:
+                _jobs[key]["running"] = False
+                _jobs[key]["returncode"] = returncode
+        return returncode
 
     try:
         proc = subprocess.Popen(
@@ -210,7 +303,9 @@ def _run_group(keys: list[str], db_path: str, exports_dir: str, source_dir: str,
         rc = _run_stage_blocking(key, db_path, exports_dir, source_dir, size, orientation)
         with _group_lock:
             stop = _group_state["pause_requested"] or _group_state["stop_requested"]
-        if stop or rc != 0:
+        with _jobs_lock:
+            review_failed = bool(_jobs.get(key, {}).get("nonblocking_failure"))
+        if stop or (rc != 0 and not review_failed):
             break
     with _group_lock:
         _group_state["running"] = False
@@ -273,13 +368,20 @@ def make_llama_lifecycle(engine_state: dict | None):
     load/batch/unload), shared shape used by every screen's chat endpoint so the model
     isn't kept resident between screens. Returns (ensure_fn, release_fn, proc_ref)."""
     proc_ref = {"proc": None}
+    lock_held = {"value": False}
     state = engine_state if engine_state is not None else {}
 
     def ensure():
         if proc_ref["proc"] is None:
+            MODEL_LOCK.acquire()
+            lock_held["value"] = True
             state["state"] = "loading"
             try:
                 proc_ref["proc"] = start_server()
+            except Exception:
+                MODEL_LOCK.release()
+                lock_held["value"] = False
+                raise
             finally:
                 state["state"] = "ready" if proc_ref["proc"] is not None else "idle"
 
@@ -288,7 +390,12 @@ def make_llama_lifecycle(engine_state: dict | None):
         if proc is not None:
             proc_ref["proc"] = None
             state["state"] = "idle"
-            stop_server(proc)
+            try:
+                stop_server(proc)
+            finally:
+                if lock_held["value"]:
+                    MODEL_LOCK.release()
+                    lock_held["value"] = False
 
     return ensure, release, proc_ref
 
@@ -301,12 +408,25 @@ STAGE_GROUP_SCRIPT = """
 function pollStageGroup() {
   fetch('/status').then(r => r.json()).then(data => {
     const jobs = data.jobs || {};
+    const stats = data.stats || {};
     document.querySelectorAll('.stage[data-key]').forEach(el => {
       const key = el.dataset.key;
       const job = jobs[key];
       const badgeEl = el.querySelector('[data-badge]');
       const progressEl = el.querySelector('[data-progress]');
       const logEl = el.querySelector('[data-log]');
+      const retryBtn = el.querySelector('[data-review-retry]');
+      const reviewReady =
+        (key === 'review_qwen' && (stats.qwen_described || 0) > 0)
+        || (key === 'review_spread' && stats.spreads_json)
+        || (key === 'review_render' && (stats.rendered_count || 0) > 0);
+      if (retryBtn) {
+        retryBtn.style.display = reviewReady ? 'inline-block' : 'none';
+        retryBtn.disabled = !!data.any_running;
+        retryBtn.textContent = job && job.running ? 'Review running...'
+          : job && job.returncode === 0 ? 'Run review again'
+          : job && job.returncode !== null ? 'Retry review' : 'Run review';
+      }
       let badge = 'idle';
       if (job) {
         if (job.running) badge = 'running';
@@ -352,6 +472,15 @@ document.addEventListener('click', (e) => {
     details.textContent = open ? 'Details' : 'Hide details';
     return;
   }
+  const retryBtn = e.target.closest('[data-review-retry]');
+  if (retryBtn) {
+    const key = retryBtn.dataset.reviewRetry;
+    retryBtn.disabled = true;
+    fetch('/run-group?keys=' + encodeURIComponent(key), {method: 'POST'}).then(r => {
+      if (!r.ok) return r.json().then(d => alert(d.error || 'Could not retry review.'));
+    }).catch(() => alert('Could not retry review.')).finally(() => { retryBtn.disabled = false; });
+    return;
+  }
   const startBtn = e.target.closest('[data-group-start]');
   if (startBtn) {
     const keys = startBtn.closest('.stage-group').dataset.groupKeys;
@@ -377,11 +506,17 @@ def stage_group_html(keys: list[str], title: str = "Pipeline stages") -> str:
     rows = []
     for key in keys:
         stage = STAGE_BY_KEY[key]
+        retry_control = (
+            f'<button type="button" class="btn btn-outline btn-sm" data-review-retry="{stage["key"]}" '
+            'style="display:none;">Retry review</button>'
+            if stage.get("review_checkpoint") else ""
+        )
         rows.append(f"""
         <div class="stage" data-key="{stage['key']}">
           <div class="stage-head">
             <span class="badge idle" data-badge>idle</span>
             <strong>{html.escape(stage['label'])}</strong>
+            {retry_control}
             <a href="#" class="details-toggle" data-details-toggle style="font-size:11.5px;color:var(--text-faint);">Details</a>
           </div>
           <div class="stage-progress" data-progress></div>
@@ -489,7 +624,10 @@ document.getElementById('orientationSelect').addEventListener('change', (e) => {
 });
 document.getElementById('newProjectBtn').addEventListener('click', () => {
   if (!confirm('This will permanently DELETE the project database and all exports (photos on disk are untouched). Continue?')) return;
-  fetch('/stop-project', {method: 'POST'}).then(() => location.reload());
+  fetch('/stop-project', {method: 'POST'}).then(r => r.json().then(data => {
+    if (!r.ok) throw new Error(data.error || 'Could not clear the project.');
+    location.reload();
+  })).catch(error => alert(error.message));
 });
 function pollSetupStats() {
   fetch('/status').then(r => r.json()).then(data => {
@@ -617,15 +755,29 @@ def make_handler(db_path: str, exports_dir: str, state: dict, engine_state: dict
                 if any(k in SIZE_REQUIRED_STAGES for k in keys) and not state.get("size"):
                     self._send_json(json.dumps({"error": "Choose a print size on Setup before running this stage."}).encode("utf-8"), 400)
                     return
-                if _any_running():
-                    self._send_json(json.dumps({"error": "Another stage is already running -- pause it first."}).encode("utf-8"), 409)
-                    return
-                threading.Thread(
+                with _review_lock:
+                    if _review_state["running"] or _pipeline_running():
+                        self._send_json(json.dumps({"error": "Another stage or album review is already running."}).encode("utf-8"), 409)
+                        return
+                    with _group_lock:
+                        _group_state["running"] = True
+                        _group_state["keys"] = list(keys)
+                        _group_state["pause_requested"] = False
+                        _group_state["stop_requested"] = False
+                thread = threading.Thread(
                     target=_run_group,
                     args=(keys, db_path, exports_dir, state["source_dir"], state.get("size", ""),
                           state.get("orientation", "landscape")),
                     daemon=True,
-                ).start()
+                )
+                try:
+                    thread.start()
+                except RuntimeError as exc:
+                    with _group_lock:
+                        _group_state["running"] = False
+                        _group_state["keys"] = []
+                    self._send_json(json.dumps({"error": f"Could not start stage group: {exc}"}).encode("utf-8"), 500)
+                    return
                 self._accept()
                 return
 
@@ -637,16 +789,23 @@ def make_handler(db_path: str, exports_dir: str, state: dict, engine_state: dict
                 return
 
             if path == "/stop-project":
-                with _group_lock:
-                    _group_state["stop_requested"] = True
-                _terminate_current()
-                _wipe_project(db_path, exports_dir)
-                with _group_lock:
-                    _group_state["running"] = False
-                    _group_state["keys"] = []
-                    _group_state["stop_requested"] = False
-                state["size"] = ""
-                state["orientation"] = "landscape"
+                with _review_lock:
+                    if _review_state["running"]:
+                        self._send_json(
+                            b'{"error":"Wait for the album review to finish before starting a new project."}',
+                            409,
+                        )
+                        return
+                    with _group_lock:
+                        _group_state["stop_requested"] = True
+                    _terminate_current()
+                    _wipe_project(db_path, exports_dir)
+                    with _group_lock:
+                        _group_state["running"] = False
+                        _group_state["keys"] = []
+                        _group_state["stop_requested"] = False
+                    state["size"] = ""
+                    state["orientation"] = "landscape"
                 self._accept()
                 return
 
