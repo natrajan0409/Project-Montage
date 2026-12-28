@@ -189,7 +189,7 @@ spreads are stale and tells you to re-render before it will let you export.
 ### 1. Clone and set up Python
 
 ```bash
-git clone https://github.com/vsd9992/Project-Montage.git
+git clone https://github.com/natrajan0409/Project-Montage.git
 cd Project-Montage
 python -m venv .venv
 .venv\Scripts\activate        # Windows
